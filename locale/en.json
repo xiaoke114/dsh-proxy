@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Proxy",
+    "description": "Embeds a mihomo core in DSH: import a subscription, pick a node, start or stop it, with overseas egress through the proxy and Chinese hosts direct."
+  }
+}

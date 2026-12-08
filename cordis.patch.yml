@@ -1,0 +1,15 @@
+# @local/dsh-proxy：内嵌 mihomo 内核 + 设置页「代理」栏目
+- insert:
+    - id: dsh-proxy
+      name: '@local/dsh-proxy'
+      config:
+        autoStart: true
+        routingEnabled: true
+        mixedPort: 7891
+        controllerPort: 9091
+        defaultMode: rule
+        # dataDir 默认 %USERPROFILE%\.dsh\proxy-center
+        # corePath 默认空：首次启动从本机 Clash Verge 拷一份 verge-mihomo.exe 进去
+        # modelRoutes:
+        #   'my-gateway/custom-foreign-alias': proxy
+        #   'my-local-alias': direct
