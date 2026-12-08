@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Route DSH model requests by provider and model ID through an embedded mihomo core or directly.",
-  "scripts": { "test": "node --test model-routing.test.mjs selection.test.mjs external-proxy.test.mjs" },
+  "scripts": {
+    "test": "node --test model-routing.test.mjs selection.test.mjs external-proxy.test.mjs"
+  },
   "main": "index.js",
   "exports": {
     ".": "./index.js",
@@ -15,10 +17,7 @@
   "files": [
     "index.js",
     "model-routing.js",
-    "model-routing.test.mjs",
-    "selection.test.mjs",
     "external-proxy.js",
-    "external-proxy.test.mjs",
     "LICENSE",
     "client.js",
     "cordis.patch.yml",
@@ -38,6 +37,12 @@
       ]
     }
   },
-  "devDependencies": { "undici": "^8.11.2" },
-  "license": "MIT"
+  "engines": { "node": ">=22.19.0" },
+  "devDependencies": {
+    "undici": "^8.11.2"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "yaml": "^2.9.1"
+  }
 }

@@ -17,14 +17,26 @@ import { createModelPolicy, installModelRouting, loadUndici } from './model-rout
 import { detectLocalProxies, isLocalSettingsRequest, validPort } from './external-proxy.js'
 import { basename, join } from 'node:path'
 import { spawn } from 'node:child_process'
+import { connect } from 'node:net'
 import { createWriteStream } from 'node:fs'
 import {
   copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, appendFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { randomBytes } from 'node:crypto'
+import { parse, stringify } from 'yaml'
 
 const TAG = '[dsh-proxy]'
+const CORE_MODES = ['rule', 'global', 'direct']
+const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+class SettingsError extends Error {
+  constructor(message, status = 400) {
+    super(message)
+    this.status = status
+  }
+}
 
 /** Clash Verge 的已知安装/数据位置：只用于"首次拷贝内核 + 一键导入订阅"。 */
 const CV_DATA = join(process.env.APPDATA ?? '', 'io.github.clash-verge-rev.clash-verge-rev')
@@ -36,7 +48,7 @@ const OWNED_KEYS = new Set([
   'external-controller', 'external-controller-pipe', 'external-controller-tls',
   'external-controller-cors', 'external-ui', 'external-ui-name', 'external-ui-url',
   'secret', 'allow-lan', 'bind-address', 'mode', 'log-level', 'tun', 'interface-name',
-  'listeners', 'inbounds', 'iptables', 'ebpf', 'profile', 'dns', 'external-controller-unix',
+  'listeners', 'inbounds', 'iptables', 'ebpf', 'profile', 'external-controller-unix',
   'routing-mark', 'authentication', 'ipv6', 'unified-delay',
 ])
 
@@ -84,192 +96,45 @@ function fileSize(file) {
 }
 
 /* ------------------------------------------------------------------ */
-/* YAML 轻量处理（不引第三方依赖）                                      */
+/* YAML 配置处理                                      */
 /* ------------------------------------------------------------------ */
 
-/** 顶层 key 名（第 0 列、形如 `key:`）。 */
-const topLevelKey = (line) => {
-  const m = /^([A-Za-z0-9_-]+):/.exec(line)
-  return m ? m[1] : null
-}
-
-/** 从 profile 文本里剥掉我们接管的顶层配置项（含它的缩进子块）。 */
-function stripOwnedKeys(text) {
-  const lines = text.split(/\r?\n/)
-  const out = []
-  let skipping = false
-  for (const line of lines) {
-    const key = topLevelKey(line)
-    if (key !== null) {
-      skipping = OWNED_KEYS.has(key)
-      if (skipping) continue
-      out.push(line)
-      continue
-    }
-    if (skipping) continue
-    out.push(line)
-  }
-  return out.join('\n')
-}
-
-/** 宽松读 `key: value`（只用于 profiles.yaml 这种邻接结构）。 */
-function scanProfilesYaml(text) {
-  const result = { current: '', items: [] }
-  let item = null
-  for (const rawLine of text.split(/\r?\n/)) {
-    if (/^\s*#/.test(rawLine) || rawLine.trim() === '') continue
-    const atRoot = /^[^\s-]/.test(rawLine)
-    const m = /^\s*-?\s*([A-Za-z0-9_-]+):\s*(.*)$/.exec(rawLine)
-    if (!m) continue
-    const [, key, value] = m
-    const trimmed = value.trim()
-    if (atRoot) {
-      if (key === 'current') result.current = trimmed
-      continue
-    }
-    if (key === 'uid' && /^\s*-/.test(rawLine)) {
-      item = { uid: trimmed, url: '', file: '', name: '', type: '' }
-      result.items.push(item)
-      continue
-    }
-    if (item && !/^\s{4,}/.test(rawLine)) {
-      if (key === 'url' || key === 'file' || key === 'name' || key === 'type') item[key] = trimmed
-    }
-  }
-  return result
-}
-
-/** 机场订阅常在 proxy-groups 的 all: 里塞"剩余流量 / 到期时间 / 官网"这类信息条，
- *  它们不是真节点，被 URLTest/Fallback 选中就会让那条链路直接不通。导入和渲染时都剔掉。 */
-const INFO_NODE_RE = /(剩余|到期|重置|套餐|官网|流量|距离|客服|公告|购买|续费|订阅|群组)/
-
-/** 从流式列表 `[a, b, 'c']` 里剔掉命中 drop() 的项，按引号感知切分，保留原有顺序。
- *  机场订阅常把组写成一行 `- { name: X, proxies: [自动选择, '剩余流量：1 GB', …] }`。 */
-function filterFlowList(listText, drop) {
-  const items = []
-  let current = ''
-  let quote = null
-  for (const ch of listText) {
-    if (quote !== null) {
-      current += ch
-      if (ch === quote) quote = null
-      continue
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch
-      current += ch
-      continue
-    }
-    if (ch === ',') {
-      items.push(current)
-      current = ''
-      continue
-    }
-    current += ch
-  }
-  if (current.trim() !== '') items.push(current)
-  const kept = items
-    .map((item) => item.trim())
-    .filter((item) => item !== '')
-    .filter((item) => !drop(item.replace(/^['"]|['"]$/g, '')))
-  return kept.join(', ')
-}
-
-/** 在一行里把 `proxies: [...]` / `all: [...]` 的流式列表过滤掉信息条（引号、方括号感知）。 */
-function replaceFlowLists(line, drop) {
-  const re = /\b(?:proxies|all):\s*\[/g
-  let result = ''
-  let last = 0
-  let match
-  while ((match = re.exec(line)) !== null) {
-    const open = match.index + match[0].length - 1
-    let depth = 0
-    let quote = null
-    let index = open
-    for (; index < line.length; index += 1) {
-      const ch = line[index]
-      if (quote !== null) {
-        if (ch === quote) quote = null
-        continue
-      }
-      if (ch === "'" || ch === '"') {
-        quote = ch
-        continue
-      }
-      if (ch === '[') depth += 1
-      else if (ch === ']') {
-        depth -= 1
-        if (depth === 0) break
-      }
-    }
-    if (depth !== 0) break
-    result += `${line.slice(last, match.index)}${match[0]}${filterFlowList(line.slice(open + 1, index), drop)}]`
-    last = index + 1
-    re.lastIndex = last
-  }
-  return result + line.slice(last)
-}
-
-function dropInfoNodesFromGroups(text) {
-  const lines = text.split(/\r?\n/)
-  const out = []
-  let inGroups = false
-  let inAll = false
-  let allIndent = 0
-  for (const line of lines) {
-    const key = topLevelKey(line)
-    if (key !== null) {
-      inGroups = key === 'proxy-groups'
-      inAll = false
-      out.push(line)
-      continue
-    }
-    if (!inGroups) {
-      out.push(line)
-      continue
-    }
-    // 一行式（flow）写法：把 proxies: [...] / all: [...] 里的信息条剔掉
-    if (/\b(?:proxies|all):\s*\[/.test(line)) {
-      out.push(replaceFlowLists(line, (name) => INFO_NODE_RE.test(name)))
-      continue
-    }
-    const allMatch = /^(\s*)all:\s*$/.exec(line)
-    if (allMatch) {
-      inAll = true
-      allIndent = allMatch[1].length
-      out.push(line)
-      continue
-    }
-    if (inAll) {
-      const item = /^(\s*)-\s*(.+?)\s*$/.exec(line)
-      if (item) {
-        if (item[1].length > allIndent && INFO_NODE_RE.test(item[2])) continue
-        out.push(line)
-        continue
-      }
-      if (line.trim() === '') {
-        out.push(line)
-        continue
-      }
-      inAll = false
-      out.push(line)
-      continue
-    }
-    out.push(line)
-  }
-  return out.join('\n')
-}
-
-/** 有些站点把 Clash YAML 做了 base64，这一手兜住。 */
-function decodeBase64Yaml(text) {
-  const compact = text.replace(/\s+/g, '')
-  if (compact === '' || !/^[A-Za-z0-9+/=]+$/.test(compact)) return null
+function parseConfig(text) {
   try {
-    const decoded = Buffer.from(compact, 'base64').toString('utf8')
-    return /^\s*proxies\s*:/m.test(decoded) ? decoded : null
-  } catch {
-    return null
+    const config = parse(text, { merge: true, logLevel: 'silent', maxAliasCount: 100 })
+    if (isRecord(config)) return config
+  } catch { /* YAML diagnostics can include subscription credentials. */ }
+  throw new SettingsError('无法读取 YAML，请检查配置格式。')
+}
+
+function subscriptionConfig(text) {
+  const config = parseConfig(text)
+  if (!Array.isArray(config.proxies) && !isRecord(config['proxy-providers'])) {
+    throw new SettingsError('订阅缺少 proxies 或 proxy-providers，请使用 Clash 格式。')
   }
+  return config
+}
+
+function stripOwnedKeys(config) {
+  for (const key of OWNED_KEYS) delete config[key]
+  // Keep resolver settings, but never import a standalone DNS listener.
+  if (isRecord(config.dns)) delete config.dns.listen
+  return config
+}
+
+// Some subscriptions define the information rows as actual proxies. Filter only
+// recognizable status labels and keep the original group if nothing would remain.
+const INFO_NODE_RE = /^(?:剩余流量|距离下次重置(?:剩余)?|(?:套餐|订阅)到期(?:时间)?)\s*[:：]/
+function dropInfoNodesFromGroups(config) {
+  for (const group of Array.isArray(config['proxy-groups']) ? config['proxy-groups'] : []) {
+    if (!isRecord(group)) continue
+    for (const key of ['proxies', 'all']) {
+      if (!Array.isArray(group[key])) continue
+      const kept = group[key].filter((name) => !INFO_NODE_RE.test(String(name).trim()))
+      if (kept.length) group[key] = kept
+    }
+  }
+  return config
 }
 
 /* ------------------------------------------------------------------ */
@@ -281,9 +146,9 @@ export class CoreManager {
     this.cfg = cfg
     this.logger = logger
     this.child = null
-    this.starting = false
-    this.logStream = null
-    this.state = readJson(cfg.stateFile, {
+    this.lifecycle = Promise.resolve()
+    const stored = readJson(cfg.stateFile, null)
+    this.state = {
       mode: '',
       selections: {},
       profileSource: '',
@@ -292,11 +157,17 @@ export class CoreManager {
       routingEnabled: cfg.routingEnabled,
       strategyMode: 'auto',
       apiPolicies: {},
-    })
+      ...(isRecord(stored) ? stored : {}),
+    }
+    if (!CORE_MODES.includes(this.state.mode)) this.state.mode = ''
+    this.state.selections = isRecord(this.state.selections)
+      ? Object.fromEntries(Object.entries(this.state.selections).filter(([, name]) => typeof name === 'string' && name))
+      : {}
     if (typeof this.state.routingEnabled !== 'boolean') this.state.routingEnabled = cfg.routingEnabled
     if (!['auto', 'manual'].includes(this.state.strategyMode)) this.state.strategyMode = 'auto'
     if (!this.state.apiPolicies || typeof this.state.apiPolicies !== 'object' || Array.isArray(this.state.apiPolicies)) this.state.apiPolicies = {}
-    this.secret = this.state.secret || randomBytes(12).toString('hex')
+    this.secret = typeof this.state.secret === 'string' && /^[a-f0-9]{24}$/.test(this.state.secret)
+      ? this.state.secret : randomBytes(12).toString('hex')
     this.state.secret = this.secret
   }
 
@@ -307,9 +178,9 @@ export class CoreManager {
   /* ---- 首次准备：内核 + geo 数据 ---- */
 
   coreBinary() {
-    if (this.cfg.corePath && existsSync(this.cfg.corePath)) return this.cfg.corePath
     const embedded = join(this.cfg.coreDir, 'mihomo.exe')
     if (existsSync(embedded)) return embedded
+    if (this.cfg.corePath && existsSync(this.cfg.corePath)) return this.cfg.corePath
     const candidates = [
       join(CV_INSTALL, 'verge-mihomo.exe'),
       join(CV_INSTALL, 'verge-mihomo-alpha.exe'),
@@ -345,11 +216,9 @@ export class CoreManager {
   }
 
   applyProfile(text, meta) {
+    const config = stripOwnedKeys(subscriptionConfig(text))
     ensureDir(this.cfg.dataDir)
-    if (!/^\s*proxies\s*:/m.test(text)) {
-      throw new Error('这份订阅里没有 proxies 段——像是 v2ray/ss 订阅或 base64 编码，请换成 Clash 格式的订阅链接')
-    }
-    writeTextAtomic(this.profilePath(), stripOwnedKeys(text))
+    writeTextAtomic(this.profilePath(), stringify(config))
     this.state.profileSource = meta.source
     delete this.state.profileUrl
     this.state.profileName = meta.name ?? ''
@@ -359,80 +228,71 @@ export class CoreManager {
   }
 
   /** 一键导入：直接读本机 Clash Verge 当前 profile 文件（不需要联网）。 */
-  importFromClashVerge() {
-    const profilesFile = join(CV_DATA, 'profiles.yaml')
-    if (!existsSync(profilesFile)) throw new Error('本机没有找到 Clash Verge 的数据目录，直接填订阅链接即可')
-    const parsed = scanProfilesYaml(readFileSync(profilesFile, 'utf8'))
-    const item = parsed.items.find((i) => i.uid === parsed.current)
-      ?? parsed.items.filter((i) => i.type === 'remote').pop()
-    if (!item || !item.file || item.file !== basename(item.file) || /[\\/:]/.test(item.file) || ['.', '..'].includes(item.file)) {
-      throw new Error('Clash Verge 里没有可用的本地订阅文件')
-    }
-    const profileFile = join(CV_DATA, 'profiles', item.file)
-    if (!existsSync(profileFile)) throw new Error(`Clash Verge 的订阅文件不存在：${item.file}`)
-    const text = readFileSync(profileFile, 'utf8')
+  importFromClashVerge(dataDir = CV_DATA) {
+    const profilesFile = join(dataDir, 'profiles.yaml')
+    if (!existsSync(profilesFile)) throw new SettingsError('本机没有找到 Clash Verge 的数据目录，可以填订阅链接。')
+    const profiles = parseConfig(readFileSync(profilesFile, 'utf8'))
+    const items = Array.isArray(profiles.items) ? profiles.items.filter(isRecord) : []
+    const valid = items.filter(({ type, file }) => ['remote', 'local'].includes(type) &&
+      typeof file === 'string' && file && file === basename(file) && !/[\\/:]/.test(file) &&
+      !['.', '..'].includes(file) && existsSync(join(dataDir, 'profiles', file)))
+    const item = valid.find(({ uid }) => uid === profiles.current) ?? valid.findLast(({ type }) => type === 'remote')
+    if (!item) throw new SettingsError('Clash Verge 没有可导入的订阅。请选中完整的远程或本地订阅。')
+    const text = readFileSync(join(dataDir, 'profiles', item.file), 'utf8')
     this.applyProfile(text, { source: 'clash-verge', name: item.name || item.file })
     return { name: item.name || item.file }
   }
 
   async importFromUrl(url) {
-    const clean = String(url ?? '').trim()
-    if (!/^https?:\/\//i.test(clean)) throw new Error('订阅地址必须是 http:// 或 https:// 开头')
-    const attempt = async (ua) => {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 30000)
-      try {
-        const response = await fetch(clean, { signal: controller.signal, headers: { 'user-agent': ua, accept: '*/*' } })
-        const text = await response.text()
-        return { status: response.status, ok: response.ok, text }
-      } finally {
-        clearTimeout(timer)
-      }
-    }
+    const clean = typeof url === 'string' ? url.trim() : ''
+    if (!URL.canParse(clean) || !/^https?:\/\//i.test(clean)) throw new SettingsError('订阅地址必须是有效的 HTTP 或 HTTPS 链接。')
     const name = new URL(clean).hostname
-    // 多数机场只对 Clash 系 UA 返回 YAML，其它 UA 会给 base64 节点列表，所以按 Clash UA 逐个试。
     for (const ua of ['clash-verge/v2.5.8', 'ClashXPro/1.118.0']) {
-      const result = await attempt(ua)
-      if (result.status === 429) throw new Error('订阅站点限流（HTTP 429），过一两分钟再导入')
-      if (!result.ok) throw new Error(`订阅请求失败：HTTP ${result.status}`)
-      if (/^\s*proxies\s*:/m.test(result.text)) {
-        this.applyProfile(result.text, { source: 'url', name })
-        return { name, bytes: result.text.length, ua }
+      const response = await fetch(clean, { signal: AbortSignal.timeout(30000), headers: { 'user-agent': ua, accept: '*/*' } })
+      if (!response.ok) {
+        await response.body?.cancel()
+        if (response.status === 429) throw new SettingsError('订阅站点限流（HTTP 429），稍后再导入。')
+        throw new SettingsError(`订阅请求失败（HTTP ${response.status}）。`)
       }
-      const decoded = decodeBase64Yaml(result.text)
-      if (decoded !== null) {
-        this.applyProfile(decoded, { source: 'url', name })
-        return { name, bytes: decoded.length, ua, decodedBase64: true }
+      const limit = 8 * 1024 * 1024
+      const chunks = []
+      let bytes = 0
+      for await (const chunk of response.body ?? []) {
+        bytes += chunk.byteLength
+        if (bytes > limit) throw new SettingsError('订阅文件超过 8 MiB。', 413)
+        chunks.push(chunk)
       }
+      const text = Buffer.concat(chunks).toString('utf8')
+      const compact = text.replace(/\s+/g, '')
+      const encoded = /^[A-Za-z0-9+/=]+$/.test(compact)
+      const configText = encoded ? Buffer.from(compact, 'base64').toString('utf8') : text
+      try { subscriptionConfig(configText) } catch { continue }
+      this.applyProfile(configText, { source: 'url', name })
+      return { name, bytes, ua, ...(encoded ? { decodedBase64: true } : {}) }
     }
-    throw new Error('这份订阅返回的不是 Clash 配置（可能是不带 Clash UA 的 base64 节点列表或网页）。已用 Clash 内核 UA 重试过，换一个 Clash 格式订阅链接试试')
+    throw new SettingsError('订阅未返回有效的 Clash 配置，请检查订阅格式。')
   }
-
-  /* ---- 运行配置 ---- */
 
   renderConfig() {
     ensureDir(this.cfg.dataDir)
     const profileText = existsSync(this.profilePath()) ? readFileSync(this.profilePath(), 'utf8') : ''
-    const body = profileText.trim() === ''
-      ? 'proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n'
-      : dropInfoNodesFromGroups(stripOwnedKeys(profileText))
-    const header = [
-      '# 由 DSH 代理插件生成，内核启动时读取；改这里会被覆盖，改订阅请用设置页。',
-      `mixed-port: ${this.cfg.mixedPort}`,
-      'allow-lan: false',
-      'bind-address: 127.0.0.1',
-      'ipv6: false',
-      'log-level: info',
-      'unified-delay: true',
-      `mode: ${this.state.mode || this.cfg.defaultMode}`,
-      `external-controller: 127.0.0.1:${this.cfg.controllerPort}`,
-      `secret: ${this.secret}`,
-      'tun:',
-      '  enable: false',
-      '',
-    ].join('\n')
+    const body = profileText.trim()
+      ? dropInfoNodesFromGroups(stripOwnedKeys(subscriptionConfig(profileText)))
+      : { proxies: [], 'proxy-groups': [], rules: ['MATCH,DIRECT'] }
     const configPath = join(this.cfg.dataDir, 'config.yaml')
-    writeTextAtomic(configPath, `${header}${body}\n`)
+    writeTextAtomic(configPath, stringify({
+      ...body,
+      'mixed-port': this.cfg.mixedPort,
+      'allow-lan': false,
+      'bind-address': '127.0.0.1',
+      ipv6: false,
+      'log-level': 'info',
+      'unified-delay': true,
+      mode: this.state.mode || this.cfg.defaultMode,
+      'external-controller': `127.0.0.1:${this.cfg.controllerPort}`,
+      secret: this.secret,
+      tun: { enable: false },
+    }))
     return configPath
   }
 
@@ -457,18 +317,23 @@ export class CoreManager {
   async testProxy(port) {
     const { ProxyAgent } = loadUndici()
     const dispatcher = new ProxyAgent(`http://127.0.0.1:${port}`)
-    const started = Date.now()
+    const targets = ['https://www.gstatic.com/generate_204', 'https://cp.cloudflare.com/generate_204']
+    let failure = ''
     try {
-      const response = await fetch('https://www.gstatic.com/generate_204', {
-        dispatcher,
-        redirect: 'error',
-        signal: AbortSignal.timeout(5000),
-      })
-      await response.body?.cancel()
-      if (response.status !== 204) throw new Error('Unexpected response')
-      return { elapsedMs: Date.now() - started }
-    } catch {
-      throw new Error('代理出口不可用。内嵌模式可切换到订阅中的「故障转移」组或其他节点后重试。')
+      for (const url of targets) {
+        const started = Date.now()
+        try {
+          const response = await fetch(url, { dispatcher, redirect: 'manual', signal: AbortSignal.timeout(4000) })
+          await response.body?.cancel()
+          if (response.status === 204) return { elapsedMs: Date.now() - started }
+          failure = `测速服务返回 HTTP ${response.status}`
+        } catch (error) {
+          const code = error.cause?.code
+          if (code === 'ECONNREFUSED') throw new Error(`无法连接本机代理端口 ${port}，请先启动代理。`)
+          failure = error.name === 'TimeoutError' ? '测速请求超时' : '代理隧道或 HTTPS 连接失败'
+        }
+      }
+      throw new Error(`${failure}。内嵌模式可切换节点或故障转移组后重试。`)
     } finally {
       await dispatcher.destroy()
     }
@@ -483,57 +348,113 @@ export class CoreManager {
     }
   }
 
+  portListening(port) {
+    return new Promise((resolve) => {
+      const socket = connect(port, '127.0.0.1')
+      const finish = (ok) => { socket.destroy(); resolve(ok) }
+      socket.setTimeout(750, () => finish(false))
+      socket.once('error', () => finish(false))
+      socket.once('connect', () => finish(true))
+    })
+  }
+
   /* ---- 起停 ---- */
 
-  async start() {
-    if (this.child && (await this.ready())) return { version: await this.ready() }
-    if (this.starting) throw new Error('内核正在启动中，稍等一秒')
-    this.starting = true
+  queueLifecycle(operation) {
+    const task = this.lifecycle.then(operation)
+    this.lifecycle = task.catch(() => {})
+    return task
+  }
+
+  start() {
+    return this.queueLifecycle(() => this.startCore())
+  }
+
+  stop() {
+    return this.queueLifecycle(() => this.stopCore())
+  }
+
+  async startCore() {
+    if (this.child) {
+      const version = await this.ready()
+      if (version && this.child && await this.portListening(this.cfg.mixedPort)) return { version }
+      await this.stopCore()
+    }
+    for (const port of [this.cfg.mixedPort, this.cfg.controllerPort]) {
+      if (await this.portListening(port)) throw new SettingsError(`本机端口 ${port} 已被占用。`, 409)
+    }
+    const binary = this.prepareFiles()
+    const configPath = this.renderConfig()
+    const config = parseConfig(readFileSync(configPath, 'utf8'))
+    const rules = [...(Array.isArray(config.rules) ? config.rules : []),
+      ...Object.values(isRecord(config['sub-rules']) ? config['sub-rules'] : {}).flat()]
+    const geoFiles = [
+      [/\bGEOSITE,/i, 'geosite.dat'],
+      [/\bGEOIP,/i, config['geodata-mode'] ? 'geoip.dat' : 'Country.mmdb'],
+      [/\bIP-ASN,/i, 'ASN.mmdb'],
+    ].filter(([rule, file]) => rules.some((value) => rule.test(value)) && !fileSize(join(this.cfg.dataDir, file)))
+    const geoHint = geoFiles.length ? ` 缺少 ${geoFiles.map(([, file]) => file).join('、')}，内核可能需要联网下载。` : ''
+    if (geoHint) this.logger(geoHint.trim())
+    const log = createWriteStream(join(this.cfg.dataDir, 'mihomo.log'), { flags: 'a' })
+    log.on('error', (error) => this.logger(`内核日志写入失败（${error.code ?? 'IO'}）`))
+    log.write(`\n=== ${new Date().toISOString()} start ${binary} ===\n`)
+    const child = spawn(binary, ['-d', this.cfg.dataDir, '-f', configPath], {
+      cwd: this.cfg.dataDir,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    this.child = child
+    child.stdout?.pipe(log, { end: false })
+    child.stderr?.pipe(log, { end: false })
+    let spawnError
+    child.on('error', (error) => { if (!child.pid) spawnError = error })
+    child.once('close', () => log.end())
+    child.once('exit', (code) => {
+      this.logger(`内核退出（code=${code}）`)
+      if (this.child === child) this.child = null
+    })
     try {
-      const binary = this.prepareFiles()
-      const configPath = this.renderConfig()
-      const logFile = join(this.cfg.dataDir, 'mihomo.log')
-      this.logStream = createWriteStream(logFile, { flags: 'a' })
-      this.logStream.write(`\n=== ${new Date().toISOString()} start ${binary} ===\n`)
-      this.child = spawn(binary, ['-d', this.cfg.dataDir, '-f', configPath], {
-        cwd: this.cfg.dataDir,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
-      this.child.stdout?.pipe(this.logStream)
-      this.child.stderr?.pipe(this.logStream)
-      this.child.once('exit', (code) => {
-        this.logger(`内核退出（code=${code}）`)
-        this.child = null
-      })
-      for (let i = 0; i < 40; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 250))
+      const deadline = Date.now() + 10000
+      while (Date.now() < deadline && this.child === child) {
+        await delay(250)
+        if (spawnError) throw spawnError
+        if (this.child !== child) break
         const version = await this.ready()
-        if (version) {
+        if (version && this.child === child && await this.portListening(this.cfg.mixedPort)) {
           await this.restoreSelections()
-          this.logger(`内核已就绪 v${version}（mixed-port ${this.cfg.mixedPort}，controller ${this.cfg.controllerPort}）`)
-          return { version }
+          if (this.child === child) return { version }
         }
-        if (!this.child) break
       }
-      throw new Error('内核启动失败，请查看本机内核日志')
-    } finally {
-      this.starting = false
+      throw new Error(`内核启动失败，请查看 mihomo.log 并确认代理端口未被占用。${geoHint}`)
+    } catch (error) {
+      await this.stopCore()
+      throw error
     }
   }
 
-  async stop() {
+  async stopCore() {
     const child = this.child
-    this.child = null
     if (!child) return
-    try {
-      child.kill()
-      for (let i = 0; i < 20; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 100))
-        if (child.exitCode !== null || child.killed) break
-      }
-      if (child.exitCode === null) child.kill('SIGKILL')
-    } catch { /* 已经没了 */ }
+    const exited = () => child.exitCode !== null || child.signalCode !== null || !child.pid
+    if (!exited()) {
+      const waitForExit = (signal, timeout) => new Promise((resolve, reject) => {
+        const finish = () => {
+          clearTimeout(timer)
+          child.off('exit', finish)
+          resolve()
+        }
+        const timer = setTimeout(finish, timeout)
+        child.once('exit', finish)
+        try { child.kill(signal) } catch (error) {
+          reject(error)
+          finish()
+        }
+      })
+      await waitForExit('SIGTERM', 2000)
+      if (!exited()) await waitForExit('SIGKILL', 2000)
+      if (!exited()) throw new Error('未能停止内核，请检查本机进程状态。')
+    }
+    if (this.child === child) this.child = null
     this.logger('内核已停止')
   }
 
@@ -545,12 +466,12 @@ export class CoreManager {
     let mode = this.state.mode || this.cfg.defaultMode
     let groups = []
     if (running) {
+      const [configs, proxies] = await Promise.all([
+        this.api('/configs').catch(() => null),
+        this.api('/proxies').catch(() => null),
+      ])
+      if (CORE_MODES.includes(configs?.mode)) mode = configs.mode
       try {
-        const configs = await this.api('/configs')
-        if (configs && typeof configs.mode === 'string' && configs.mode !== '') mode = configs.mode
-      } catch { /* 忽略 */ }
-      try {
-        const proxies = await this.api('/proxies')
         const all = proxies && typeof proxies.proxies === 'object' ? proxies.proxies : {}
         groups = Object.entries(all)
           .filter(([, value]) => value && Array.isArray(value.all) && value.all.length > 0)
@@ -592,7 +513,7 @@ export class CoreManager {
   }
 
   async setMode(mode) {
-    if (!['rule', 'global', 'direct'].includes(mode)) throw new Error('模式只能是 rule / global / direct')
+    if (!CORE_MODES.includes(mode)) throw new SettingsError('模式只能是 rule / global / direct')
     this.state.mode = mode
     this.save()
     if (await this.ready()) await this.api('/configs', { method: 'PATCH', body: JSON.stringify({ mode }) })
@@ -621,22 +542,11 @@ export class CoreManager {
   }
 
   async selectNode(group, name) {
-    if (typeof group !== 'string' || !group || typeof name !== 'string' || !name) throw new Error('需要 group 与 name')
+    if (typeof group !== 'string' || !group || typeof name !== 'string' || !name) throw new SettingsError('需要 group 与 name')
     await this.applyNode(group, name)
     this.state.selections = { ...this.state.selections, [group]: name }
     this.state.selectedGroup = group
     this.save()
-  }
-
-  recentLog(lines = 40) {
-    const logFile = join(this.cfg.dataDir, 'mihomo.log')
-    if (!existsSync(logFile)) return []
-    try {
-      const text = readFileSync(logFile, 'utf8')
-      return text.split(/\r?\n/).filter((l) => l.trim() !== '').slice(-lines)
-    } catch {
-      return []
-    }
   }
 
   setRouting(enabled) {
@@ -645,12 +555,12 @@ export class CoreManager {
   }
 
   setStrategyMode(mode) {
-    if (!['auto', 'manual'].includes(mode)) throw new Error('策略模式只能是 auto / manual')
+    if (!['auto', 'manual'].includes(mode)) throw new SettingsError('策略模式只能是 auto / manual')
     this.saveStrategySetting('strategyMode', mode)
   }
 
   setApiPolicy(api, strategy) {
-    if (!api || !['auto', 'direct', 'proxy'].includes(strategy)) throw new Error('无效的 API 策略')
+    if (!api || !['auto', 'direct', 'proxy'].includes(strategy)) throw new SettingsError('无效的 API 策略')
     this.saveStrategySetting('apiPolicies', { ...this.state.apiPolicies, [api]: strategy })
   }
 
@@ -670,7 +580,7 @@ export class CoreManager {
 export const inject = ['webServer']
 
 export function apply(ctx, config) {
-  const raw = config && typeof config === 'object' ? config : {}
+  const raw = isRecord(config) ? config : {}
   const dataDir = typeof raw.dataDir === 'string' && raw.dataDir.trim() !== ''
     ? raw.dataDir.trim()
     : join(homedir(), '.dsh', 'proxy-center')
@@ -690,11 +600,13 @@ export function apply(ctx, config) {
     mixedPort: clampInt(raw.mixedPort, 7891, 1024, 65535),
     controllerPort: clampInt(raw.controllerPort, 9091, 1024, 65535),
     corePath: typeof raw.corePath === 'string' ? raw.corePath.trim() : '',
-    defaultMode: ['rule', 'global', 'direct'].includes(raw.defaultMode) ? raw.defaultMode : 'rule',
+    defaultMode: CORE_MODES.includes(raw.defaultMode) ? raw.defaultMode : 'rule',
     routingEnabled: raw.routingEnabled !== false,
     autoStart: raw.autoStart !== false,
     modelRoutes: raw.modelRoutes,
   }
+
+  if (cfg.mixedPort === cfg.controllerPort) throw new SettingsError('代理端口和控制端口必须不同。')
 
   const info = (message) => console.log(TAG, message)
   const core = new CoreManager(cfg, info)
@@ -702,6 +614,7 @@ export function apply(ctx, config) {
     const port = core.state.externalPort
     return validPort(port) && port !== cfg.mixedPort && port !== cfg.controllerPort ? port : null
   }
+  const failedDiscoveries = new Set()
   let routingAvailable = false
   try {
     ctx.effect(() => installModelRouting(ctx, {
@@ -712,8 +625,11 @@ export function apply(ctx, config) {
         mode: () => core.state.strategyMode,
         apiPolicies: () => core.state.apiPolicies,
         onDiscover(api) {
-          try { core.setApiPolicy(api, 'auto') }
-          catch { pluginLog('无法保存新 API 策略') }
+          if (failedDiscoveries.has(api)) return
+          try { core.setApiPolicy(api, 'auto') } catch {
+            failedDiscoveries.add(api)
+            pluginLog('无法保存新 API 策略')
+          }
         },
       }),
     }), 'dsh-proxy: model routing')
@@ -726,7 +642,7 @@ export function apply(ctx, config) {
   let startupTimer
   ctx.effect(() => () => {
     clearTimeout(startupTimer)
-    void core.stop()
+    void core.stop().catch((error) => pluginLog(`停止内核失败：${error.message}`))
   }, 'dsh-proxy: 停内核')
 
   /* 自动启动（内嵌代理：DSH 起来就把内核拉起来） */
@@ -734,6 +650,7 @@ export function apply(ctx, config) {
     startupTimer = setTimeout(() => {
       void (async () => {
         try {
+          if (externalPort() !== null) return
           await core.start()
           pluginLog('autoStart: 内核已就绪')
         } catch (error) {
@@ -746,13 +663,31 @@ export function apply(ctx, config) {
 
   /* ---- HTTP 桥：给设置页用 ---- */
   const routes = []
-  const readBody = (req) => new Promise((resolve) => {
-    let raw = ''
-    req.on('data', (chunk) => { raw += chunk; if (raw.length > 262144) req.destroy() })
-    req.on('end', () => {
-      try { resolve(raw === '' ? {} : JSON.parse(raw)) } catch { resolve({}) }
+  const readBody = (req) => new Promise((resolve, reject) => {
+    const chunks = []
+    let bytes = 0
+    let tooLarge = false
+    req.on('data', (chunk) => {
+      if (tooLarge) return
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      bytes += buffer.length
+      if (bytes > 256 * 1024) {
+        tooLarge = true
+        chunks.length = 0
+        reject(new SettingsError('设置请求体超过 256 KiB。', 413))
+      } else chunks.push(buffer)
     })
-    req.on('error', () => resolve({}))
+    req.once('end', () => {
+      if (tooLarge) return
+      try {
+        const body = bytes === 0 ? {} : JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        if (!isRecord(body)) throw new Error('Invalid settings object')
+        resolve(body)
+      } catch { reject(new SettingsError('设置请求必须是有效的 JSON 对象。')) }
+    })
+    const abort = () => reject(new SettingsError('设置请求已中断。'))
+    req.once('error', abort)
+    req.once('close', abort)
   })
   const sendJson = (res, status, value) => {
     const body = JSON.stringify(value)
@@ -771,13 +706,19 @@ export function apply(ctx, config) {
       kind: 'exact',
       path,
       handler: async (req, res) => {
-        if (!guard(req, res, path.endsWith('/state') || path.endsWith('/log') ? 'GET' : 'POST')) return
+        if (!guard(req, res, path.endsWith('/state') ? 'GET' : 'POST')) return
         try {
           const value = await handler(req, res)
           if (value !== undefined) sendJson(res, 200, { ok: true, value })
         } catch (error) {
-          const message = path.endsWith('/subscribe') ? '导入失败：请检查订阅格式、本机配置或网络。' : error?.code ? '操作失败，请检查本机状态。' : error?.message
-          sendJson(res, 200, { ok: false, message: message || '操作失败' })
+          if (res.destroyed) return
+          const code = error?.code ?? error?.cause?.code
+          const safeCode = typeof code === 'string' && /^[A-Z][A-Z_0-9]{1,32}$/.test(code) ? code : ''
+          const message = error instanceof SettingsError ? error.message
+            : path.endsWith('/subscribe') ? '导入失败，请检查订阅链接、文件或网络。'
+            : safeCode ? `操作失败（${safeCode}），请查看本机日志。` : error?.message
+          if (path.endsWith('/subscribe') && safeCode) pluginLog(`导入订阅失败（${safeCode}）`)
+          sendJson(res, error instanceof SettingsError ? error.status : 500, { ok: false, message: message || '操作失败' })
         }
       },
     })
@@ -792,7 +733,7 @@ export function apply(ctx, config) {
 
   route('/api/dsh-proxy/core', async (req) => {
     const body = await readBody(req)
-    if (body.action !== 'start' && body.action !== 'stop') throw new Error('无效的内核操作')
+    if (body.action !== 'start' && body.action !== 'stop') throw new SettingsError('无效的内核操作')
     if (body.action === 'stop') {
       await core.stop()
       return { running: false }
@@ -803,21 +744,20 @@ export function apply(ctx, config) {
 
   route('/api/dsh-proxy/subscribe', async (req) => {
     const body = await readBody(req)
-    const wasRunning = (await core.ready()) !== null
-    let result
-    if (body.importLocal === true) result = core.importFromClashVerge()
-    else result = await core.importFromUrl(body.url)
-    // 换了订阅要重启内核才会加载新配置（热重载配置项不包含 proxies 列表）
-    if (wasRunning) {
-      await core.stop()
-      await core.start()
-    }
-    return result
+    return core.queueLifecycle(async () => {
+      const wasRunning = core.child !== null
+      const result = body.importLocal === true ? core.importFromClashVerge() : await core.importFromUrl(body.url)
+      if (wasRunning) {
+        await core.stopCore()
+        await core.startCore()
+      }
+      return result
+    })
   })
 
   route('/api/dsh-proxy/mode', async (req) => {
     const body = await readBody(req)
-    await core.setMode(body.mode)
+    await core.queueLifecycle(() => core.setMode(body.mode))
     return { mode: body.mode }
   })
 
@@ -837,7 +777,7 @@ export function apply(ctx, config) {
       core.setApiPolicy(String(body.api || '').trim().toLowerCase(), body.strategy)
       return { mode: core.state.strategyMode, apiPolicies: core.state.apiPolicies }
     }
-    throw new Error('无效的策略设置')
+    throw new SettingsError('无效的策略设置')
   })
 
   route('/api/dsh-proxy/routing', async (req) => {
@@ -847,14 +787,17 @@ export function apply(ctx, config) {
     if (body.action === 'external') {
       const port = body.port
       if (port !== null && (!validPort(port) || port === cfg.mixedPort || port === cfg.controllerPort)) {
-        throw new Error('请选择外部代理的 HTTP / Mixed 端口，不能与内嵌端口相同')
+        throw new SettingsError('请选择外部代理的 HTTP / Mixed 端口，不能与内嵌端口相同')
       }
-      const previous = core.state.externalPort
-      core.state.externalPort = port
-      try { core.save() } catch (error) { core.state.externalPort = previous; throw error }
+      await core.queueLifecycle(async () => {
+        if (port === null && cfg.autoStart) await core.startCore()
+        core.saveStrategySetting('externalPort', port)
+        if (port !== null) await core.stopCore()
+        clearTimeout(startupTimer)
+      })
       return { externalPort: externalPort() }
     }
-    if (typeof body.enabled !== 'boolean') throw new Error('无效的分流设置')
+    if (typeof body.enabled !== 'boolean') throw new SettingsError('无效的分流设置')
     core.setRouting(body.enabled)
     return { enabled: core.state.routingEnabled }
   })

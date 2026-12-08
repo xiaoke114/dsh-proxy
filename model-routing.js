@@ -79,14 +79,20 @@ export function installModelRouting(ctx, { undici, proxyUrl, enabled, policy }) 
   let active = true
 
   // Keep a single dispatcher installed. Model streams can overlap without changing global proxy settings.
-  const dispatcher = {
-    dispatch(options, handler) {
-      const route = active && scope.getStore()
-      if (!route) return previous.dispatch(options, handler)
-      const transport = route === 'proxy' && !isLoopback(options.origin) ? proxyTransport() : direct
-      return transport.dispatch(options, handler)
-    },
+  function dispatch(options, handler) {
+    const route = active && scope.getStore()
+    if (!route) return previous.dispatch(options, handler)
+    const transport = route === 'proxy' && !isLoopback(options.origin) ? proxyTransport() : direct
+    return transport.dispatch(options, handler)
   }
+  const dispatcher = new Proxy(previous, {
+    get(target, key, receiver) {
+      if (key === 'dispatch') return dispatch
+      const member = Reflect.get(target, key, target)
+      if (typeof member !== 'function') return member
+      return member.bind(key === 'compose' ? receiver : target)
+    },
+  })
   const removeListener = ctx.on('llm/stream', (options, next) => {
     // Always establish a scope, so a nested call recalculates its own decision.
     const route = enabled() ? policy(options) : undefined

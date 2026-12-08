@@ -46,7 +46,7 @@ window.__ModuleLoader__.load({
       strategy: '策略选择',
       strategyAuto: '自动选择策略',
       strategyManual: '手动选择策略',
-      strategyHint: '自动模式按模型和 API 类型判断线路；手动模式按每个 API 的选择执行，新 API 会自动加入列表。',
+      strategyHint: '自动模式按模型和 API 类型判断线路；手动模式按每个 API 的选择执行，新 API 会自动加入列表。本机网关始终直连，上游代理请在网关配置。',
       apiStrategy: 'API 策略',
       apiAuto: '自动',
       apiDirect: '直连',
@@ -62,9 +62,6 @@ window.__ModuleLoader__.load({
       useEmbedded: '使用内嵌 mihomo',
       embeddedActive: '当前：内嵌 mihomo',
       externalActive: '当前：外部代理端口',
-      log: '内核日志',
-      showLog: '展开',
-      hideLog: '收起',
       refresh: '刷新',
       done: '已完成',
       loadFailed: '读取状态失败',
@@ -108,7 +105,7 @@ window.__ModuleLoader__.load({
       strategy: 'Strategy selection',
       strategyAuto: 'Automatic strategy',
       strategyManual: 'Manual strategy',
-      strategyHint: 'Automatic mode detects the route from the model and API type. Manual mode uses each API selection. New APIs are added automatically.',
+      strategyHint: 'Automatic mode detects the route from the model and API type. Manual mode uses each API selection. New APIs are added automatically. Loopback gateways connect directly; set their upstream proxy in the gateway.',
       apiStrategy: 'API strategy',
       apiAuto: 'Auto',
       apiDirect: 'Direct',
@@ -124,9 +121,6 @@ window.__ModuleLoader__.load({
       useEmbedded: 'Use embedded mihomo',
       embeddedActive: 'Current: embedded mihomo',
       externalActive: 'Current: external proxy port',
-      log: 'Core log',
-      showLog: 'Show',
-      hideLog: 'Hide',
       refresh: 'Refresh',
       done: 'Done',
       loadFailed: 'Failed to read state',
@@ -182,19 +176,15 @@ window.__ModuleLoader__.load({
       hint: { fontSize: '12px', color: 'var(--dsw-alias-label-tertiary,#6b7280)', lineHeight: 1.45 },
       ok: { fontSize: '12px', color: 'var(--dsw-alias-label-success,#1a7f37)' },
       bad: { fontSize: '12px', color: 'var(--dsw-alias-label-danger,#cf222e)' },
-      pre: {
-        margin: 0, maxHeight: '220px', overflow: 'auto', fontSize: '11px', lineHeight: 1.5,
-        background: 'var(--dsw-alias-bg-layer-2,#f6f8fa)', borderRadius: '8px', padding: '10px',
-        color: 'var(--dsw-alias-label-secondary,#57606a)', whiteSpace: 'pre-wrap', wordBreak: 'break-all',
-      },
+
     }
 
-    async function call(path, body) {
+    async function call(path, body, signal) {
       const init = body === undefined
         ? { method: 'GET' }
         : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
       try {
-        const response = await fetch(path, init)
+        const response = await fetch(path, { ...init, signal })
         const text = await response.text()
         let json = null
         try {
@@ -234,20 +224,37 @@ window.__ModuleLoader__.load({
       const [proxyTest, setProxyTest] = React.useState(null)
       const [groupId, setGroupId] = React.useState(readGroup)
 
-      const refresh = React.useCallback(async () => {
-        const out = await call('/api/dsh-proxy/state')
-        if (out.ok) {
-          setState(out.value)
-          setError('')
-        } else {
-          setError(out.message || t('loadFailed'))
-        }
+      const pendingRefresh = React.useRef(null)
+      const mounted = React.useRef(false)
+      const refresh = React.useCallback(({ replace = false } = {}) => {
+        if (!mounted.current) return
+        if (pendingRefresh.current && !replace) return pendingRefresh.current.task
+        pendingRefresh.current?.controller.abort()
+        const controller = new AbortController()
+        const task = (async () => {
+          const out = await call('/api/dsh-proxy/state', undefined, controller.signal)
+          if (controller.signal.aborted) return
+          if (out.ok) {
+            setState(out.value)
+            setError('')
+          } else setError(out.message || t('loadFailed'))
+        })().finally(() => {
+          if (pendingRefresh.current?.controller === controller) pendingRefresh.current = null
+        })
+        pendingRefresh.current = { controller, task }
+        return task
       }, [t])
 
       React.useEffect(() => {
+        mounted.current = true
         void refresh()
         const timer = setInterval(() => { void refresh() }, 3000)
-        return () => clearInterval(timer)
+        return () => {
+          mounted.current = false
+          clearInterval(timer)
+          pendingRefresh.current?.controller.abort()
+          pendingRefresh.current = null
+        }
       }, [refresh])
 
       const groups = (state && state.groups) || []
@@ -268,7 +275,7 @@ window.__ModuleLoader__.load({
           rememberGroup('')
         }
         setNote(t('done'))
-        await refresh()
+        await refresh({ replace: true })
         setBusy('')
       }
 
@@ -306,7 +313,6 @@ window.__ModuleLoader__.load({
             : h('button', { style: S.primary, disabled: busy !== '', onClick: () => run('core', '/api/dsh-proxy/core', { action: 'start' }) },
                 busy === 'core' ? t('starting') : t('start')),
           h('button', { style: S.button, onClick: () => { void refresh() } }, t('refresh')),
-          note ? h('span', { style: note === t('done') ? S.ok : S.bad }, note) : null,
         ),
       )
 
@@ -469,6 +475,7 @@ window.__ModuleLoader__.load({
       return h('div', { style: S.wrap },
         h('p', { style: S.lead }, t('subtitle')),
         error ? h('p', { style: S.bad }, error) : null,
+        note ? h('div', { role: 'status', style: note === t('done') ? S.ok : S.bad }, note) : null,
         importCard, routingCard, strategyCard, coreCard, subscribeCard, modeCard, nodeCard,
       )
     }

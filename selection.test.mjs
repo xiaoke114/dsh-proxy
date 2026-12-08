@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { parse } from 'yaml'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -22,29 +24,101 @@ test('strategy writes are persisted and exposed by the settings state route', as
     effect(fn) { const dispose = fn(); if (dispose) effects.push(dispose) },
   }, { dataDir, autoStart: false, controllerPort: 65535 })
 
-  async function request(path, body) {
-    const req = Object.assign(Readable.from(body ? [JSON.stringify(body)] : []), {
+  async function request(path, body, status = 200, chunks = body ? [JSON.stringify(body)] : []) {
+    const req = Object.assign(Readable.from(chunks), {
       method: body ? 'POST' : 'GET',
       headers: { host: '127.0.0.1:51936', ...(body ? { 'content-type': 'application/json' } : {}) },
       socket: { remoteAddress: '127.0.0.1' },
     })
     let response
     await routes.get('/api/dsh-proxy/' + path)(req, {
-      writeHead(status) { assert.equal(status, 200) },
+      writeHead(actual) { assert.equal(actual, status) },
       end(text) { response = JSON.parse(text) },
     })
-    assert.equal(response.ok, true, response.message)
+    assert.equal(response.ok, status === 200, response.message)
     return response.value
   }
 
   await request('strategy', { action: 'mode', mode: 'manual' })
   await request('strategy', { action: 'api', api: 'example-api', strategy: 'proxy' })
+  const encoded = Buffer.from(JSON.stringify({ action: 'api', api: '\u4e2d\u6587', strategy: 'direct' }))
+  const split = encoded.indexOf(Buffer.from('\u4e2d')) + 1
+  await request('strategy', {}, 200, [encoded.subarray(0, split), encoded.subarray(split)])
+  await request('strategy', {}, 413, [Buffer.alloc(256 * 1024 + 1)])
+  await request('strategy', {}, 400, ['[]'])
   const { routing } = await request('state')
   assert.equal(routing.strategyMode, 'manual')
-  assert.deepEqual(routing.apiPolicies, { 'example-api': 'proxy' })
+  assert.deepEqual(routing.apiPolicies, { 'example-api': 'proxy', '\u4e2d\u6587': 'direct' })
   const saved = JSON.parse(readFileSync(join(dataDir, 'state.json'), 'utf8'))
   assert.equal(saved.strategyMode, routing.strategyMode)
   assert.deepEqual(saved.apiPolicies, routing.apiPolicies)
+})
+
+test('imports a complete profile and preserves DNS without exposing listeners', (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-proxy-profile-'))
+  t.after(() => rmSync(dataDir, { recursive: true }))
+  const stateFile = join(dataDir, 'state.json')
+  writeFileSync(stateFile, JSON.stringify({ mode: 'invalid\nmode', selections: 'old', secret: 'invalid\nsecret' }))
+  const manager = new CoreManager({ dataDir, stateFile, mixedPort: 17891, controllerPort: 19091, defaultMode: 'rule' }, () => {})
+  assert.deepEqual(manager.state.selections, {})
+  mkdirSync(join(dataDir, 'profiles'))
+  writeFileSync(join(dataDir, 'profiles.yaml'), `current: merge
+items:
+  - uid: merge
+    type: merge
+    file: Merge.yaml
+  - uid: subscription
+    type: remote
+    file: profile.yaml
+    name: Test subscription
+`)
+  writeFileSync(join(dataDir, 'profiles', 'profile.yaml'), `"port": 7000
+allow-lan: true
+bind-address: 0.0.0.0
+proxies: []
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+  nameserver: [1.1.1.1]
+proxy-groups:
+  - name: Test
+    proxies: ["剩余流量：1 GB", "流量包-香港"]
+  - name: All
+    proxies: ["套餐到期：明天"]
+`)
+  assert.deepEqual(manager.importFromClashVerge(dataDir), { name: 'Test subscription' })
+  const config = parse(readFileSync(manager.renderConfig(), 'utf8'))
+  assert.equal(config.mode, 'rule')
+  assert.equal(config.port, undefined)
+  assert.equal(config['allow-lan'], false)
+  assert.equal(config['bind-address'], '127.0.0.1')
+  assert.equal(config['external-controller'], '127.0.0.1:19091')
+  assert.match(config.secret, /^[a-f0-9]{24}$/)
+  assert.deepEqual(config.dns, { enable: true, nameserver: ['1.1.1.1'] })
+  assert.deepEqual(config['proxy-groups'].map((group) => group.proxies), [['流量包-香港'], ['套餐到期：明天']])
+})
+
+test('serializes core operations and waits for exit instead of the killed flag', async () => {
+  const manager = new CoreManager({}, () => {})
+  const calls = []
+  const child = Object.assign(new EventEmitter(), {
+    pid: 1, exitCode: null, signalCode: null, killed: false,
+    kill(signal) {
+      this.killed = true
+      calls.push(signal)
+      setTimeout(() => {
+        this.signalCode = signal
+        this.emit('exit', null, signal)
+      }, 120)
+    },
+  })
+  manager.child = child
+  manager.startCore = async () => {
+    assert.equal(manager.child, null)
+    calls.push('start')
+  }
+  await Promise.all([manager.stop(), manager.start()])
+  assert.deepEqual(calls, ['SIGTERM', 'start'])
 })
 
 test('saves accepted selections, restores valid nodes only, and preserves GLOBAL', async () => {
@@ -88,7 +162,7 @@ test('reopened settings show the saved rule group and the actual live node', () 
   let hook
   const React = { createElement: h, useState(value) {
     return [hook++ === 0 ? state : typeof value === 'function' ? value() : value, () => {}]
-  }, useEffect() {}, useCallback: (f) => f }
+  }, useEffect() {}, useCallback: (f) => f, useRef: (current) => ({ current }) }
   const window = { __ModuleLoader__: { load: (value) => { bundle = value } }, sessionStorage: { getItem: (k) => storage.get(k), setItem: (k, v) => storage.set(k, v) } }
   runInNewContext(readFileSync(new URL('./client.js', import.meta.url), 'utf8'), { window })
   bundle.factory(() => React).apply({ effect() {}, locale: { bind: () => (k) => k }, slots: {
