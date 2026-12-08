@@ -1,6 +1,7 @@
 *
 !/.gitignore
 !/README.md
+!/CHANGELOG-策略模式.md
 !/package.json
 !/package-lock.json
 !/cordis.patch.yml

@@ -12,7 +12,7 @@ const foreignProviders = new Set([
 
 const normalize = (value) => typeof value === 'string' ? value.trim().toLowerCase() : ''
 
-export function createModelPolicy(rules = {}) {
+export function createModelPolicy(rules = {}, { mode = 'auto', apiPolicies = {}, onDiscover } = {}) {
   const overrides = new Map()
   for (const [key, value] of Object.entries(rules ?? {})) {
     if (['direct', 'proxy'].includes(value)) overrides.set(normalize(key), value)
@@ -20,6 +20,12 @@ export function createModelPolicy(rules = {}) {
   return ({ provider, model }) => {
     const providerId = normalize(provider)
     const modelId = normalize(model)
+    const currentPolicies = typeof apiPolicies === 'function' ? apiPolicies() : apiPolicies
+    const strategy = currentPolicies?.[providerId]
+    const knownStrategy = ['auto', 'direct', 'proxy'].includes(strategy) ? strategy : undefined
+    if (providerId && !knownStrategy) onDiscover?.(providerId)
+    const currentMode = typeof mode === 'function' ? mode() : mode
+    if (currentMode === 'manual' && knownStrategy && knownStrategy !== 'auto') return knownStrategy
     const override = overrides.get(`${providerId}/${modelId}`) ?? overrides.get(modelId)
     if (override) return override
     // Gateways commonly add vendor/ and region: prefixes to the upstream model ID.

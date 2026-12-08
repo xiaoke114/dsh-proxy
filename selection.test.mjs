@@ -1,8 +1,51 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { CoreManager } from './index.js'
+import { apply, CoreManager } from './index.js'
+
+test('strategy writes are persisted and exposed by the settings state route', async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-proxy-settings-'))
+  const routes = new Map()
+  const effects = []
+  const webServer = { register({ path, handler }) { routes.set(path, handler) } }
+  t.after(() => {
+    for (const dispose of effects.reverse()) dispose()
+    rmSync(dataDir, { recursive: true })
+  })
+  apply({
+    get: () => webServer,
+    on: () => () => {},
+    effect(fn) { const dispose = fn(); if (dispose) effects.push(dispose) },
+  }, { dataDir, autoStart: false, controllerPort: 65535 })
+
+  async function request(path, body) {
+    const req = Object.assign(Readable.from(body ? [JSON.stringify(body)] : []), {
+      method: body ? 'POST' : 'GET',
+      headers: { host: '127.0.0.1:51936', ...(body ? { 'content-type': 'application/json' } : {}) },
+      socket: { remoteAddress: '127.0.0.1' },
+    })
+    let response
+    await routes.get('/api/dsh-proxy/' + path)(req, {
+      writeHead(status) { assert.equal(status, 200) },
+      end(text) { response = JSON.parse(text) },
+    })
+    assert.equal(response.ok, true, response.message)
+    return response.value
+  }
+
+  await request('strategy', { action: 'mode', mode: 'manual' })
+  await request('strategy', { action: 'api', api: 'example-api', strategy: 'proxy' })
+  const { routing } = await request('state')
+  assert.equal(routing.strategyMode, 'manual')
+  assert.deepEqual(routing.apiPolicies, { 'example-api': 'proxy' })
+  const saved = JSON.parse(readFileSync(join(dataDir, 'state.json'), 'utf8'))
+  assert.equal(saved.strategyMode, routing.strategyMode)
+  assert.deepEqual(saved.apiPolicies, routing.apiPolicies)
+})
 
 test('saves accepted selections, restores valid nodes only, and preserves GLOBAL', async () => {
   const state = { selections: { GLOBAL: 'DIRECT', Main: 'old', Missing: 'gone', Auto: 'a' } }

@@ -8,6 +8,18 @@ import { createModelPolicy, installModelRouting, loadUndici } from './model-rout
 
 const policy = createModelPolicy({ 'gateway/internal': 'proxy', 'claude-local': 'direct' })
 
+test('new APIs are discoverable and manual strategies override automatic routing', () => {
+  const discovered = []
+  const policies = { 'new-api': 'auto' }
+  const manual = createModelPolicy({}, { mode: () => 'manual', apiPolicies: () => policies, onDiscover: (api) => discovered.push(api) })
+  assert.equal(manual({ provider: 'new-api', model: 'gpt-5' }), 'proxy')
+  assert.equal(manual({ provider: 'new-api', model: 'deepseek-v4' }), 'direct')
+  policies['new-api'] = 'direct'
+  assert.equal(manual({ provider: 'new-api', model: 'gpt-5' }), 'direct')
+  assert.equal(manual({ provider: 'another-api', model: 'gpt-5' }), 'proxy')
+  assert.deepEqual(discovered, ['another-api'])
+})
+
 test('model families, provider fallback, and exact overrides', () => {
   for (const [provider, model, expected] of [
     ['gateway', 'region:openai/GPT-5.4', 'proxy'],

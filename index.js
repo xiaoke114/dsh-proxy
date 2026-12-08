@@ -290,8 +290,12 @@ export class CoreManager {
       profileName: '',
       profileUpdatedAt: 0,
       routingEnabled: cfg.routingEnabled,
+      strategyMode: 'auto',
+      apiPolicies: {},
     })
     if (typeof this.state.routingEnabled !== 'boolean') this.state.routingEnabled = cfg.routingEnabled
+    if (!['auto', 'manual'].includes(this.state.strategyMode)) this.state.strategyMode = 'auto'
+    if (!this.state.apiPolicies || typeof this.state.apiPolicies !== 'object' || Array.isArray(this.state.apiPolicies)) this.state.apiPolicies = {}
     this.secret = this.state.secret || randomBytes(12).toString('hex')
     this.state.secret = this.secret
   }
@@ -450,6 +454,26 @@ export class CoreManager {
     return text === '' ? null : JSON.parse(text)
   }
 
+  async testProxy(port) {
+    const { ProxyAgent } = loadUndici()
+    const dispatcher = new ProxyAgent(`http://127.0.0.1:${port}`)
+    const started = Date.now()
+    try {
+      const response = await fetch('https://www.gstatic.com/generate_204', {
+        dispatcher,
+        redirect: 'error',
+        signal: AbortSignal.timeout(5000),
+      })
+      await response.body?.cancel()
+      if (response.status !== 204) throw new Error('Unexpected response')
+      return { elapsedMs: Date.now() - started }
+    } catch {
+      throw new Error('代理出口不可用。内嵌模式可切换到订阅中的「故障转移」组或其他节点后重试。')
+    } finally {
+      await dispatcher.destroy()
+    }
+  }
+
   async ready() {
     try {
       const version = await this.api('/version')
@@ -557,7 +581,12 @@ export class CoreManager {
         bytes: fileSize(this.profilePath()),
         present: existsSync(this.profilePath()),
       },
-      routing: { enabled: this.state.routingEnabled === true, proxyUrl: `http://127.0.0.1:${this.cfg.mixedPort}` },
+      routing: {
+        enabled: this.state.routingEnabled === true,
+        proxyUrl: `http://127.0.0.1:${this.cfg.mixedPort}`,
+        strategyMode: this.state.strategyMode,
+        apiPolicies: this.state.apiPolicies,
+      },
       clashVerge: { data: existsSync(CV_DATA), profiles: existsSync(join(CV_DATA, 'profiles.yaml')) },
     }
   }
@@ -614,6 +643,22 @@ export class CoreManager {
     this.state.routingEnabled = enabled === true
     this.save()
   }
+
+  setStrategyMode(mode) {
+    if (!['auto', 'manual'].includes(mode)) throw new Error('策略模式只能是 auto / manual')
+    this.saveStrategySetting('strategyMode', mode)
+  }
+
+  setApiPolicy(api, strategy) {
+    if (!api || !['auto', 'direct', 'proxy'].includes(strategy)) throw new Error('无效的 API 策略')
+    this.saveStrategySetting('apiPolicies', { ...this.state.apiPolicies, [api]: strategy })
+  }
+
+  saveStrategySetting(key, value) {
+    const previous = this.state[key]
+    this.state[key] = value
+    try { this.save() } catch (error) { this.state[key] = previous; throw error }
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -663,7 +708,14 @@ export function apply(ctx, config) {
       undici: loadUndici(),
       proxyUrl: () => `http://127.0.0.1:${externalPort() ?? cfg.mixedPort}`,
       enabled: () => core.state.routingEnabled === true,
-      policy: createModelPolicy(cfg.modelRoutes),
+      policy: createModelPolicy(cfg.modelRoutes, {
+        mode: () => core.state.strategyMode,
+        apiPolicies: () => core.state.apiPolicies,
+        onDiscover(api) {
+          try { core.setApiPolicy(api, 'auto') }
+          catch { pluginLog('无法保存新 API 策略') }
+        },
+      }),
     }), 'dsh-proxy: model routing')
     routingAvailable = true
     pluginLog('apply: 已启用模型分流接口 llm/stream')
@@ -734,7 +786,8 @@ export function apply(ctx, config) {
   route('/api/dsh-proxy/state', async () => {
     const snapshot = await core.snapshot()
     const { corePath, ...publicState } = snapshot
-    return { ...publicState, routing: { enabled: snapshot.routing.enabled, available: routingAvailable, externalPort: externalPort() } }
+    const { proxyUrl, ...routing } = snapshot.routing
+    return { ...publicState, routing: { ...routing, available: routingAvailable, externalPort: externalPort() } }
   })
 
   route('/api/dsh-proxy/core', async (req) => {
@@ -774,9 +827,23 @@ export function apply(ctx, config) {
     return { group: body.group, name: body.name }
   })
 
+  route('/api/dsh-proxy/strategy', async (req) => {
+    const body = await readBody(req)
+    if (body.action === 'mode') {
+      core.setStrategyMode(body.mode)
+      return { mode: core.state.strategyMode, apiPolicies: core.state.apiPolicies }
+    }
+    if (body.action === 'api') {
+      core.setApiPolicy(String(body.api || '').trim().toLowerCase(), body.strategy)
+      return { mode: core.state.strategyMode, apiPolicies: core.state.apiPolicies }
+    }
+    throw new Error('无效的策略设置')
+  })
+
   route('/api/dsh-proxy/routing', async (req) => {
     const body = await readBody(req)
     if (body.action === 'detect') return { candidates: detectLocalProxies().filter(({ port }) => port !== cfg.mixedPort && port !== cfg.controllerPort) }
+    if (body.action === 'test') return core.testProxy(externalPort() ?? cfg.mixedPort)
     if (body.action === 'external') {
       const port = body.port
       if (port !== null && (!validPort(port) || port === cfg.mixedPort || port === cfg.controllerPort)) {

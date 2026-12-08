@@ -43,8 +43,18 @@ window.__ModuleLoader__.load({
       routingUnavailable: '当前 DSH 宿主的模型分流不可用。',
       routingCoreStopped: 'mihomo 已停止，使用代理的模型请求会失败。',
       routingToggle: '按模型分流',
+      strategy: '策略选择',
+      strategyAuto: '自动选择策略',
+      strategyManual: '手动选择策略',
+      strategyHint: '自动模式按模型和 API 类型判断线路；手动模式按每个 API 的选择执行，新 API 会自动加入列表。',
+      apiStrategy: 'API 策略',
+      apiAuto: '自动',
+      apiDirect: '直连',
+      apiProxy: '代理',
       quickImport: '快捷导入',
       detect: '识别本机代理 App',
+      proxyTest: '测试当前代理',
+      proxyTestOk: '代理出口可用，耗时',
       detectedNone: '未找到支持的监听配置。可手动输入 App 的 HTTP / Mixed 端口。',
       externalHint: '只识别监听端口，不导入节点、订阅或账户。外部 App 需保持运行；纯 SOCKS 端口不可用。',
       externalPort: 'HTTP / Mixed 端口',
@@ -95,8 +105,18 @@ window.__ModuleLoader__.load({
       routingUnavailable: 'Model routing is unavailable in this DSH host.',
       routingCoreStopped: 'Mihomo is stopped. Model requests requiring the proxy will fail.',
       routingToggle: 'Route by model',
+      strategy: 'Strategy selection',
+      strategyAuto: 'Automatic strategy',
+      strategyManual: 'Manual strategy',
+      strategyHint: 'Automatic mode detects the route from the model and API type. Manual mode uses each API selection. New APIs are added automatically.',
+      apiStrategy: 'API strategy',
+      apiAuto: 'Auto',
+      apiDirect: 'Direct',
+      apiProxy: 'Proxy',
       quickImport: 'Quick import',
       detect: 'Detect local proxy apps',
+      proxyTest: 'Test current proxy',
+      proxyTestOk: 'Proxy reachable in',
       detectedNone: 'No supported listener found. Enter the HTTP / Mixed port manually.',
       externalHint: 'Only listener ports are imported, never nodes, subscriptions, or accounts. Keep the external app running. SOCKS-only ports are unsupported.',
       externalPort: 'HTTP / Mixed port',
@@ -211,6 +231,7 @@ window.__ModuleLoader__.load({
       const [url, setUrl] = React.useState('')
       const [candidates, setCandidates] = React.useState(null)
       const [portText, setPortText] = React.useState('')
+      const [proxyTest, setProxyTest] = React.useState(null)
       const [groupId, setGroupId] = React.useState(readGroup)
 
       const refresh = React.useCallback(async () => {
@@ -233,6 +254,7 @@ window.__ModuleLoader__.load({
       const hasSavedNode = (g) => g.nodes.includes(state?.selections?.[g.name])
 
       const run = async (key, path, body) => {
+        setProxyTest(null)
         setBusy(key)
         setNote('')
         const out = await call(path, body)
@@ -368,12 +390,24 @@ window.__ModuleLoader__.load({
         setBusy('')
       }
       const chooseExternal = (port) => run('external', '/api/dsh-proxy/routing', { action: 'external', port })
+      const testProxy = async () => {
+        setBusy('test-proxy')
+        setProxyTest(null)
+        try {
+          const out = await call('/api/dsh-proxy/routing', { action: 'test' })
+          setProxyTest({ ok: out.ok, text: out.ok ? t('proxyTestOk') + ' ' + out.value.elapsedMs + ' ms' : out.message || t('loadFailed') })
+        } finally {
+          setBusy('')
+        }
+      }
       const importCard = h(Card, { title: t('quickImport') },
         h('div', { style: S.hint }, externalPort ? t('externalActive') + ' ' + externalPort : t('embeddedActive')),
         h('div', { style: S.hint }, t('externalHint')),
         h('div', { style: S.row },
           h('button', { style: S.button, disabled: busy !== '', onClick: detect }, busy === 'detect' ? t('working') : t('detect')),
           externalPort ? h('button', { style: S.button, disabled: busy !== '', onClick: () => chooseExternal(null) }, t('useEmbedded')) : null,
+          h('button', { style: S.button, disabled: busy !== '' || (!externalPort && !state.running), onClick: testProxy }, busy === 'test-proxy' ? t('working') : t('proxyTest')),
+          proxyTest ? h('span', { role: 'status', style: proxyTest.ok ? S.ok : S.bad }, proxyTest.text) : null,
         ),
         candidates?.length === 0 ? h('div', { style: S.hint }, t('detectedNone')) : null,
         ...((candidates || []).map(({ app, port }) => h('div', { key: app + port, style: S.row },
@@ -384,6 +418,39 @@ window.__ModuleLoader__.load({
           h('input', { style: S.input, inputMode: 'numeric', maxLength: 5, value: portText, 'aria-label': t('externalPort'), placeholder: t('externalPort'), onChange: (e) => setPortText(e.target.value) }),
           h('button', { style: S.button, disabled: busy !== '' || portNumber < 1024 || portNumber > 65535, onClick: () => chooseExternal(portNumber) }, t('useExternal')),
         ),
+      )
+
+      const strategyMode = state.routing.strategyMode === 'manual' ? 'manual' : 'auto'
+      const apiPolicies = state.routing.apiPolicies || {}
+      const apiEntries = Object.entries(apiPolicies).sort(([a], [b]) => a.localeCompare(b))
+      const strategyButton = (mode, label) => h('button', {
+        key: mode,
+        style: strategyMode === mode ? S.primary : S.button,
+        disabled: busy !== '',
+        onClick: () => run('strategy:' + mode, '/api/dsh-proxy/strategy', { action: 'mode', mode }),
+      }, label)
+      const strategyCard = h(Card, { title: t('strategy') },
+        h('div', { style: S.row },
+          strategyButton('auto', t('strategyAuto')),
+          strategyButton('manual', t('strategyManual')),
+        ),
+        h('div', { style: S.hint }, t('strategyHint')),
+        strategyMode === 'manual' && apiEntries.length > 0
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+              apiEntries.map(([api, strategy]) => h('div', { key: api, style: S.row },
+                h('span', { style: { ...S.kvValue, minWidth: '160px' } }, api),
+                h('select', {
+                  style: S.select, value: strategy, disabled: busy !== '',
+                  'aria-label': t('apiStrategy') + ' ' + api,
+                  onChange: (e) => run('api:' + api, '/api/dsh-proxy/strategy', { action: 'api', api, strategy: e.target.value }),
+                }, [
+                  h('option', { key: 'auto', value: 'auto' }, t('apiAuto')),
+                  h('option', { key: 'direct', value: 'direct' }, t('apiDirect')),
+                  h('option', { key: 'proxy', value: 'proxy' }, t('apiProxy')),
+                ]),
+              )),
+            )
+          : null,
       )
 
       const routingCard = h(Card, { title: t('routing') },
@@ -402,7 +469,7 @@ window.__ModuleLoader__.load({
       return h('div', { style: S.wrap },
         h('p', { style: S.lead }, t('subtitle')),
         error ? h('p', { style: S.bad }, error) : null,
-        importCard, routingCard, coreCard, subscribeCard, modeCard, nodeCard,
+        importCard, routingCard, strategyCard, coreCard, subscribeCard, modeCard, nodeCard,
       )
     }
 
