@@ -15,6 +15,8 @@
 
 import { createModelPolicy, installModelRouting, loadUndici } from './model-routing.js'
 import { detectLocalProxies, isLocalSettingsRequest, validPort } from './external-proxy.js'
+import { createRelay } from './relay.js'
+import { normalizeSubscription } from './formats.js'
 import { basename, join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { connect } from 'node:net'
@@ -24,7 +26,15 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { randomBytes } from 'node:crypto'
-import { parse, stringify } from 'yaml'
+import { createRequire } from 'node:module'
+
+let yaml
+try { yaml = createRequire(import.meta.url)('yaml') } catch { /* Keep the settings page available. */ }
+const yamlHint = 'YAML 依赖不可用。请在插件目录运行 npm install --omit=dev，再重启 DSH。'
+function requireYaml() {
+  if (!yaml) throw new SettingsError(yamlHint, 503)
+  return yaml
+}
 
 const TAG = '[dsh-proxy]'
 const CORE_MODES = ['rule', 'global', 'direct']
@@ -41,6 +51,31 @@ class SettingsError extends Error {
 /** Clash Verge 的已知安装/数据位置：只用于"首次拷贝内核 + 一键导入订阅"。 */
 const CV_DATA = join(process.env.APPDATA ?? '', 'io.github.clash-verge-rev.clash-verge-rev')
 const CV_INSTALL = join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Clash Verge')
+
+/** 内嵌拷贝后的固定文件名。 */
+const CORE_NAME = process.platform === 'win32' ? 'mihomo.exe' : 'mihomo'
+
+/** Clash 系内核（mihomo / Clash.Meta / Clash Premium / Verge 自带）共用同一套
+ *  YAML 配置与 external-controller 接口，可以直接内嵌复用。 */
+const CLASH_CORE_NAMES = [
+  'verge-mihomo.exe', 'verge-mihomo-alpha.exe',
+  'mihomo.exe', 'mihomo-windows-amd64.exe', 'mihomo-alpha.exe',
+  'clash-meta.exe', 'clash-meta-alpha.exe',
+  'clash-win64.exe', 'clash.exe',
+]
+const CLASH_CORE_DIRS = [
+  CV_INSTALL,
+  join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Clash for Windows'),
+  join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Clash Nyanpasu'),
+  join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Clash Verge'),
+  join(process.env.LOCALAPPDATA ?? '', 'Programs', 'mihomo'),
+  join(process.env.USERPROFILE ?? '', '.config', 'clash'),
+]
+const CORE_CANDIDATES = CLASH_CORE_DIRS.flatMap((dir) => CLASH_CORE_NAMES.map((name) => join(dir, name)))
+
+/** Sing-box / v2ray 这类内核的配置格式与 Clash 不同，识别出来后给出准确提示，
+ *  而不是让内核抛一句看不懂的解析错误。 */
+const FOREIGN_CORE_NAMES = ['sing-box.exe', 'v2ray.exe', 'xray.exe']
 
 /** 我们自己管理的 mihomo 顶层配置项：导入 profile 时先剥掉，再写我们的值。 */
 const OWNED_KEYS = new Set([
@@ -100,19 +135,19 @@ function fileSize(file) {
 /* ------------------------------------------------------------------ */
 
 function parseConfig(text) {
+  const { parseDocument } = requireYaml()
   try {
-    const config = parse(text, { merge: true, logLevel: 'silent', maxAliasCount: 100 })
-    if (isRecord(config)) return config
+    const document = parseDocument(text, { merge: true, logLevel: 'silent' })
+    if (!document.errors.length) {
+      const config = document.toJS({ maxAliasCount: 100 })
+      if (isRecord(config)) return config
+    }
   } catch { /* YAML diagnostics can include subscription credentials. */ }
   throw new SettingsError('无法读取 YAML，请检查配置格式。')
 }
 
 function subscriptionConfig(text) {
-  const config = parseConfig(text)
-  if (!Array.isArray(config.proxies) && !isRecord(config['proxy-providers'])) {
-    throw new SettingsError('订阅缺少 proxies 或 proxy-providers，请使用 Clash 格式。')
-  }
-  return config
+  return normalizeSubscription(text).config
 }
 
 function stripOwnedKeys(config) {
@@ -123,15 +158,16 @@ function stripOwnedKeys(config) {
 }
 
 // Some subscriptions define the information rows as actual proxies. Filter only
-// recognizable status labels and keep the original group if nothing would remain.
-const INFO_NODE_RE = /^(?:剩余流量|距离下次重置(?:剩余)?|(?:套餐|订阅)到期(?:时间)?)\s*[:：]/
+// recognizable status labels. A group with no usable entries must fail closed.
+const INFO_NODE_RE = /^(?:(?:剩余流量|距离下次重置(?:剩余)?|(?:套餐|订阅)到期(?:时间)?)\s*[:：]|(?:剩余流量|距离下次重置(?:剩余)?|(?:套餐|订阅)到期(?:时间)?)\s+\d|官网(?:\s*[:：]\s*|\s+)(?:https?:\/\/|[\w-]+\.))/u
 function dropInfoNodesFromGroups(config) {
   for (const group of Array.isArray(config['proxy-groups']) ? config['proxy-groups'] : []) {
     if (!isRecord(group)) continue
     for (const key of ['proxies', 'all']) {
       if (!Array.isArray(group[key])) continue
       const kept = group[key].filter((name) => !INFO_NODE_RE.test(String(name).trim()))
-      if (kept.length) group[key] = kept
+      if (kept.length === group[key].length) continue
+      group[key] = kept.length || group.use?.length ? kept : ['REJECT']
     }
   }
   return config
@@ -178,27 +214,36 @@ export class CoreManager {
   /* ---- 首次准备：内核 + geo 数据 ---- */
 
   coreBinary() {
-    const embedded = join(this.cfg.coreDir, 'mihomo.exe')
+    const embedded = join(this.cfg.coreDir, CORE_NAME)
     if (existsSync(embedded)) return embedded
     if (this.cfg.corePath && existsSync(this.cfg.corePath)) return this.cfg.corePath
-    const candidates = [
-      join(CV_INSTALL, 'verge-mihomo.exe'),
-      join(CV_INSTALL, 'verge-mihomo-alpha.exe'),
-    ]
-    return candidates.find((p) => existsSync(p)) ?? ''
+    return CORE_CANDIDATES.find((file) => existsSync(file)) ?? ''
   }
 
   prepareFiles() {
     ensureDir(this.cfg.dataDir)
     ensureDir(this.cfg.coreDir)
-    const embedded = join(this.cfg.coreDir, 'mihomo.exe')
+    const embedded = join(this.cfg.coreDir, CORE_NAME)
     if (!existsSync(embedded)) {
-      const source = this.cfg.corePath && existsSync(this.cfg.corePath)
-        ? this.cfg.corePath
-        : [join(CV_INSTALL, 'verge-mihomo.exe'), join(CV_INSTALL, 'verge-mihomo-alpha.exe')].find((p) => existsSync(p))
-      if (!source) throw new Error('找不到 mihomo 内核：在插件配置里填 corePath，或先安装 Clash Verge 供首次拷贝')
-      copyFileSync(source, embedded)
-      this.logger(`已把内核拷贝到 ${embedded}（${Math.round(fileSize(embedded) / 1048576)} MB），之后不再依赖 Clash Verge`)
+      const source = this.coreBinary()
+      if (!source) {
+        const foreign = FOREIGN_CORE_NAMES
+          .flatMap((name) => CLASH_CORE_DIRS.map((dir) => join(dir, name)))
+          .find((file) => existsSync(file))
+        if (foreign) {
+          throw new SettingsError(
+            `只找到 ${basename(foreign)}，它的配置格式不是 Clash YAML，本插件暂不支持。`
+            + '请安装 mihomo / Clash.Meta / Clash Verge，或用 corePath 指定一个 Clash 系内核。', 503)
+        }
+        throw new SettingsError('找不到可用的 Clash 系内核（mihomo / Clash.Meta / Clash Verge），'
+          + '请在插件配置里填 corePath。', 503)
+      }
+      if (source !== this.cfg.corePath) {
+        copyFileSync(source, embedded)
+        this.logger(`已把内核 ${basename(source)} 拷贝到 ${embedded}（${Math.round(fileSize(embedded) / 1048576)} MB），之后不再依赖外部安装`)
+      } else {
+        this.logger(`使用 corePath 指定的内核：${source}`)
+      }
     }
     for (const name of ['geoip.dat', 'geosite.dat', 'Country.mmdb', 'ASN.mmdb']) {
       const target = join(this.cfg.dataDir, name)
@@ -206,7 +251,7 @@ export class CoreManager {
       const source = [join(CV_DATA, name), join(CV_INSTALL, 'resources', name)].find((p) => existsSync(p))
       if (source) copyFileSync(source, target)
     }
-    return embedded
+    return existsSync(embedded) ? embedded : this.cfg.corePath
   }
 
   /* ---- 订阅（profile） ---- */
@@ -218,7 +263,7 @@ export class CoreManager {
   applyProfile(text, meta) {
     const config = stripOwnedKeys(subscriptionConfig(text))
     ensureDir(this.cfg.dataDir)
-    writeTextAtomic(this.profilePath(), stringify(config))
+    writeTextAtomic(this.profilePath(), requireYaml().stringify(config))
     this.state.profileSource = meta.source
     delete this.state.profileUrl
     this.state.profileName = meta.name ?? ''
@@ -244,6 +289,7 @@ export class CoreManager {
   }
 
   async importFromUrl(url) {
+    requireYaml()
     const clean = typeof url === 'string' ? url.trim() : ''
     if (!URL.canParse(clean) || !/^https?:\/\//i.test(clean)) throw new SettingsError('订阅地址必须是有效的 HTTP 或 HTTPS 链接。')
     const name = new URL(clean).hostname
@@ -274,11 +320,16 @@ export class CoreManager {
   }
 
   renderConfig() {
+    const { stringify } = requireYaml()
     ensureDir(this.cfg.dataDir)
-    const profileText = existsSync(this.profilePath()) ? readFileSync(this.profilePath(), 'utf8') : ''
-    const body = profileText.trim()
-      ? dropInfoNodesFromGroups(stripOwnedKeys(subscriptionConfig(profileText)))
-      : { proxies: [], 'proxy-groups': [], rules: ['MATCH,DIRECT'] }
+    let body = { proxies: [], 'proxy-groups': [], rules: ['MATCH,DIRECT'] }
+    if (existsSync(this.profilePath())) {
+      try {
+        body = dropInfoNodesFromGroups(stripOwnedKeys(subscriptionConfig(readFileSync(this.profilePath(), 'utf8'))))
+      } catch {
+        throw new SettingsError('已保存的订阅无法读取，请在「订阅」重新导入。', 409)
+      }
+    }
     const configPath = join(this.cfg.dataDir, 'config.yaml')
     writeTextAtomic(configPath, stringify({
       ...body,
@@ -315,7 +366,7 @@ export class CoreManager {
   }
 
   async testProxy(port) {
-    const { ProxyAgent } = loadUndici()
+    const { ProxyAgent, fetch: undiciFetch } = loadUndici()
     const dispatcher = new ProxyAgent(`http://127.0.0.1:${port}`)
     const targets = ['https://www.gstatic.com/generate_204', 'https://cp.cloudflare.com/generate_204']
     let failure = ''
@@ -323,7 +374,7 @@ export class CoreManager {
       for (const url of targets) {
         const started = Date.now()
         try {
-          const response = await fetch(url, { dispatcher, redirect: 'manual', signal: AbortSignal.timeout(4000) })
+          const response = await undiciFetch(url, { dispatcher, redirect: 'manual', signal: AbortSignal.timeout(4000) })
           await response.body?.cancel()
           if (response.status === 204) return { elapsedMs: Date.now() - started }
           failure = `测速服务返回 HTTP ${response.status}`
@@ -367,7 +418,16 @@ export class CoreManager {
   }
 
   start() {
-    return this.queueLifecycle(() => this.startCore())
+    return this.queueLifecycle(async () => {
+      try {
+        const result = await this.startCore()
+        this.startupIssue = ''
+        return result
+      } catch (error) {
+        this.startupIssue = error instanceof SettingsError ? error.message : '内核启动失败，请查看本机内核日志。'
+        throw error
+      }
+    })
   }
 
   stop() {
@@ -375,6 +435,7 @@ export class CoreManager {
   }
 
   async startCore() {
+    if (this.cfg.embeddedIssue) throw new SettingsError(this.cfg.embeddedIssue, 503)
     if (this.child) {
       const version = await this.ready()
       if (version && this.child && await this.portListening(this.cfg.mixedPort)) return { version }
@@ -461,7 +522,7 @@ export class CoreManager {
   /* ---- 状态 ---- */
 
   async snapshot() {
-    const version = await this.ready()
+    const version = this.cfg.embeddedIssue ? null : await this.ready()
     const running = version !== null
     let mode = this.state.mode || this.cfg.defaultMode
     let groups = []
@@ -490,7 +551,8 @@ export class CoreManager {
       mixedPort: this.cfg.mixedPort,
       controllerPort: this.cfg.controllerPort,
       corePath: this.coreBinary(),
-      embeddedCore: fileSize(join(this.cfg.coreDir, 'mihomo.exe')) > 0,
+      embeddedCore: fileSize(join(this.cfg.coreDir, CORE_NAME)) > 0,
+      coreFile: this.coreBinary() ? basename(this.coreBinary()) : '',
       mode,
       groups,
       selections: this.state.selections,
@@ -516,7 +578,7 @@ export class CoreManager {
     if (!CORE_MODES.includes(mode)) throw new SettingsError('模式只能是 rule / global / direct')
     this.state.mode = mode
     this.save()
-    if (await this.ready()) await this.api('/configs', { method: 'PATCH', body: JSON.stringify({ mode }) })
+    if (this.child && await this.ready()) await this.api('/configs', { method: 'PATCH', body: JSON.stringify({ mode }) })
     this.renderConfig()
   }
 
@@ -604,9 +666,17 @@ export function apply(ctx, config) {
     routingEnabled: raw.routingEnabled !== false,
     autoStart: raw.autoStart !== false,
     modelRoutes: raw.modelRoutes,
+    relayEnabled: raw.relayEnabled !== false,
+    relayPort: clampInt(raw.relayPort, 7867, 1024, 65535),
+    relayUpstream: typeof raw.relayUpstream === 'string' && /^https?:\/\//i.test(raw.relayUpstream.trim())
+      ? raw.relayUpstream.trim().replace(/\/+$/, '')
+      : 'https://api.aizzz.xyz',
   }
 
-  if (cfg.mixedPort === cfg.controllerPort) throw new SettingsError('代理端口和控制端口必须不同。')
+  const embeddedIssue = cfg.mixedPort === cfg.controllerPort
+    ? '代理端口和控制端口相同，请在插件配置中设置不同端口并重启 DSH。'
+    : !yaml ? yamlHint : ''
+  cfg.embeddedIssue = embeddedIssue
 
   const info = (message) => console.log(TAG, message)
   const core = new CoreManager(cfg, info)
@@ -615,8 +685,14 @@ export function apply(ctx, config) {
     return validPort(port) && port !== cfg.mixedPort && port !== cfg.controllerPort ? port : null
   }
   const failedDiscoveries = new Set()
+  // A blocked embedded core with no external port has nowhere to send proxy
+  // traffic. Leave routing off in that case so model requests keep using the
+  // host's own networking instead of failing inside the request path.
+  const routingConfigured = !embeddedIssue || externalPort() !== null
   let routingAvailable = false
+  if (!routingConfigured) pluginLog(`apply: 跳过模型分流，${embeddedIssue}`)
   try {
+    if (!routingConfigured) throw new SettingsError(embeddedIssue, 503)
     ctx.effect(() => installModelRouting(ctx, {
       undici: loadUndici(),
       proxyUrl: () => `http://127.0.0.1:${externalPort() ?? cfg.mixedPort}`,
@@ -637,6 +713,7 @@ export function apply(ctx, config) {
     pluginLog('apply: 已启用模型分流接口 llm/stream')
   } catch (error) {
     pluginLog(`apply: 模型分流不可用：${error?.message ?? error}`)
+    info('模型分流未启用，模型请求使用宿主原有网络设置')
   }
 
   let startupTimer
@@ -645,8 +722,41 @@ export function apply(ctx, config) {
     void core.stop().catch((error) => pluginLog(`停止内核失败：${error.message}`))
   }, 'dsh-proxy: 停内核')
 
+  /* 内置中继：取代外部的本机网关脚本。
+   * provider 的 baseURL 可以是 http://127.0.0.1:<relayPort>/v1，请求由插件转成
+   * HTTPS 并经内嵌代理出海 —— 不需要额外进程，也不需要 Clash Verge。 */
+  const relayState = { enabled: Boolean(cfg.relayEnabled), port: cfg.relayPort,
+    upstream: cfg.relayUpstream, listening: false, error: '' }
+  const relay = cfg.relayEnabled
+    ? createRelay({
+        port: cfg.relayPort,
+        upstream: cfg.relayUpstream,
+        proxyUrl: () => (core.state.routingEnabled === true ? `http://127.0.0.1:${externalPort() ?? cfg.mixedPort}` : null),
+        undici: loadUndici(),
+        log: (message) => { pluginLog(`relay: ${message}`); info(message) },
+      })
+    : null
+
+  if (relay) {
+    ctx.effect(() => {
+      let stopped = false
+      relay.start()
+        .then(() => { if (!stopped) { relayState.listening = true; relayState.error = '' } })
+        .catch((error) => {
+          relayState.listening = false
+          relayState.error = error.message
+          pluginLog(`中继未启动：${error.message}`)
+        })
+      return () => {
+        stopped = true
+        relayState.listening = false
+        void relay.stop().catch((error) => pluginLog(`停止中继失败：${error.message}`))
+      }
+    }, 'dsh-proxy: 内置中继')
+  }
+
   /* 自动启动（内嵌代理：DSH 起来就把内核拉起来） */
-  if (cfg.autoStart && externalPort() === null) {
+  if (cfg.autoStart && !embeddedIssue && externalPort() === null) {
     startupTimer = setTimeout(() => {
       void (async () => {
         try {
@@ -728,7 +838,13 @@ export function apply(ctx, config) {
     const snapshot = await core.snapshot()
     const { corePath, ...publicState } = snapshot
     const { proxyUrl, ...routing } = snapshot.routing
-    return { ...publicState, routing: { ...routing, available: routingAvailable, externalPort: externalPort() } }
+    return {
+      ...publicState,
+      embeddedIssue: embeddedIssue || core.startupIssue || '',
+      embeddedBlocked: Boolean(embeddedIssue),
+      relay: { ...relayState },
+      routing: { ...routing, available: routingAvailable, externalPort: externalPort() },
+    }
   })
 
   route('/api/dsh-proxy/core', async (req) => {
@@ -763,7 +879,7 @@ export function apply(ctx, config) {
 
   route('/api/dsh-proxy/select', async (req) => {
     const body = await readBody(req)
-    await core.selectNode(body.group, body.name)
+    await core.queueLifecycle(() => core.selectNode(body.group, body.name))
     return { group: body.group, name: body.name }
   })
 

@@ -38,12 +38,19 @@ window.__ModuleLoader__.load({
       currentNode: '当前节点',
       noNodes: '内核启动并导入订阅后，这里会出现节点组',
       routing: '模型分流',
+      relay: '内置中继',
+      relayOn: '已开启：本机 provider 可直接指向 http://127.0.0.1:{port}/v1，请求经内置代理出海，不需要外部网关或 Clash Verge。',
+      relayOff: '已关闭：provider 需自己配置出海方式。',
+      relayUnavailable: '中继未启动',
+      relayUpstream: '转发目标',
       routingOn: '国外模型交给所选代理，国内模型和未知渠道的未识别模型直连。本机网关始终直连。',
       routingOff: '已关闭，模型请求使用 DSH 原有网络设置。',
       routingUnavailable: '当前 DSH 宿主的模型分流不可用。',
       routingCoreStopped: 'mihomo 已停止，使用代理的模型请求会失败。',
       routingToggle: '按模型分流',
       strategy: '策略选择',
+      strategyEmpty: '还没有可设置的 API。开启模型分流后，用该 API 发起一次模型请求即可登记。',
+      proxyTestScope: '仅检测当前代理端口到测速服务的连通性。要验证模型服务，请发起一次模型请求。',
       strategyAuto: '自动选择策略',
       strategyManual: '手动选择策略',
       strategyHint: '自动模式按模型和 API 类型判断线路；手动模式按每个 API 的选择执行，新 API 会自动加入列表。本机网关始终直连，上游代理请在网关配置。',
@@ -97,12 +104,19 @@ window.__ModuleLoader__.load({
       currentNode: 'Selected',
       noNodes: 'Node groups appear once the core runs with a subscription',
       routing: 'Model routing',
+      relay: 'Built-in relay',
+      relayOn: 'On: point a local provider at http://127.0.0.1:{port}/v1 — requests leave through the embedded proxy, no extra gateway or Clash Verge needed.',
+      relayOff: 'Off: the provider must handle its own egress.',
+      relayUnavailable: 'Relay not running',
+      relayUpstream: 'Forwards to',
       routingOn: 'Foreign models use the selected proxy. Domestic models, unrecognized models on unknown providers, and loopback gateways connect directly.',
       routingOff: 'Disabled. Model requests use the original DSH network settings.',
       routingUnavailable: 'Model routing is unavailable in this DSH host.',
       routingCoreStopped: 'Mihomo is stopped. Model requests requiring the proxy will fail.',
       routingToggle: 'Route by model',
       strategy: 'Strategy selection',
+      strategyEmpty: 'No APIs discovered yet. Enable model routing and make one model request using the API to register it.',
+      proxyTestScope: 'Checks connectivity from the selected proxy port to a test service. Make a model request to verify your model provider.',
       strategyAuto: 'Automatic strategy',
       strategyManual: 'Manual strategy',
       strategyHint: 'Automatic mode detects the route from the model and API type. Manual mode uses each API selection. New APIs are added automatically. Loopback gateways connect directly; set their upstream proxy in the gateway.',
@@ -310,7 +324,7 @@ window.__ModuleLoader__.load({
           state.running
             ? h('button', { style: S.danger, disabled: busy !== '', onClick: () => run('core', '/api/dsh-proxy/core', { action: 'stop' }) },
                 busy === 'core' ? t('working') : t('stop'))
-            : h('button', { style: S.primary, disabled: busy !== '', onClick: () => run('core', '/api/dsh-proxy/core', { action: 'start' }) },
+            : h('button', { style: S.primary, disabled: busy !== '' || state.embeddedBlocked, onClick: () => run('core', '/api/dsh-proxy/core', { action: 'start' }) },
                 busy === 'core' ? t('starting') : t('start')),
           h('button', { style: S.button, onClick: () => { void refresh() } }, t('refresh')),
         ),
@@ -415,6 +429,7 @@ window.__ModuleLoader__.load({
           h('button', { style: S.button, disabled: busy !== '' || (!externalPort && !state.running), onClick: testProxy }, busy === 'test-proxy' ? t('working') : t('proxyTest')),
           proxyTest ? h('span', { role: 'status', style: proxyTest.ok ? S.ok : S.bad }, proxyTest.text) : null,
         ),
+        h('div', { style: S.hint }, t('proxyTestScope')),
         candidates?.length === 0 ? h('div', { style: S.hint }, t('detectedNone')) : null,
         ...((candidates || []).map(({ app, port }) => h('div', { key: app + port, style: S.row },
           h('span', { style: S.hint }, app + ' · ' + port),
@@ -441,6 +456,7 @@ window.__ModuleLoader__.load({
           strategyButton('manual', t('strategyManual')),
         ),
         h('div', { style: S.hint }, t('strategyHint')),
+        strategyMode === 'manual' && !apiEntries.length ? h('div', { style: S.hint }, t('strategyEmpty')) : null,
         strategyMode === 'manual' && apiEntries.length > 0
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
               apiEntries.map(([api, strategy]) => h('div', { key: api, style: S.row },
@@ -457,6 +473,19 @@ window.__ModuleLoader__.load({
               )),
             )
           : null,
+      )
+
+      const relayCard = h(Card, { title: t('relay') },
+        h('div', { style: S.row },
+          h('span', { style: S.badge(Boolean(state.relay?.listening)) },
+            state.relay?.listening ? t('running') : t('stopped')),
+          h('span', { style: S.hint }, t('relayUpstream') + ': ' + (state.relay?.upstream ?? '—')),
+        ),
+        h('div', { style: S.hint },
+          state.relay?.error ? state.relay.error
+            : state.relay?.listening
+              ? t('relayOn').replace('{port}', String(state.relay.port))
+              : t('relayOff')),
       )
 
       const routingCard = h(Card, { title: t('routing') },
@@ -476,7 +505,9 @@ window.__ModuleLoader__.load({
         h('p', { style: S.lead }, t('subtitle')),
         error ? h('p', { style: S.bad }, error) : null,
         note ? h('div', { role: 'status', style: note === t('done') ? S.ok : S.bad }, note) : null,
-        importCard, routingCard, strategyCard, coreCard, subscribeCard, modeCard, nodeCard,
+        importCard,
+        state.embeddedIssue ? h('div', { role: 'status', style: S.bad }, state.embeddedIssue) : null,
+        coreCard, relayCard, subscribeCard, routingCard, strategyCard, modeCard, nodeCard,
       )
     }
 

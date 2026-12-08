@@ -1,12 +1,15 @@
 *
 !/.gitignore
 !/README.md
-!/CHANGELOG-策略模式.md
+!/CHANGELOG.md
 !/package.json
 !/package-lock.json
 !/cordis.patch.yml
 !/index.js
 !/model-routing.js
+!/relay.js
+!/formats.js
+!/relay.test.mjs
 !/model-routing.test.mjs
 !/selection.test.mjs
 !/external-proxy.js

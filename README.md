@@ -32,6 +32,37 @@ DSH 的「设置 → 代理」插件。按每次实际调用的模型分流：�
 
 设置页的「策略选择」提供两种模式。自动模式沿用模型家族和 provider 判断规则。手动模式允许为每个已使用过的 API 选择自动、直连或代理。插件在 `llm/stream` 首次看到新 API 时会立即把它写入 `state.json`，默认策略为自动，因此新增 API 会自动出现在列表里并具备可执行策略。策略选择按 provider 保存，DSH 重启后仍然保留。
 
+## 内置中继（不再需要外部网关）
+
+有些模型服务对直连地区封锁，而 provider 的 `baseURL` 只能写本机地址。以前这需要一个额外的本机网关脚本常驻；现在这个职责内置在插件里：
+
+- 插件在 `127.0.0.1:7867` 起一个中继，**只**转发到一个上游（默认 `https://api.aizzz.xyz`），经内嵌代理出海。
+- provider 直接写 `http://127.0.0.1:7867/v1` 即可，**不需要 Clash Verge，也不需要任何外部进程**。
+- 随插件启停；设置页「内置中继」显示监听状态、上游与错误原因。
+- 只接受本机回环连接，不按路径开放代理，不能当作通用 HTTP 代理使用。
+
+配置项：
+
+```yaml
+relayEnabled: true
+relayPort: 7867
+relayUpstream: 'https://api.aizzz.xyz'
+```
+
+## 订阅格式兼容
+
+插件把订阅统一归一化成 Clash 配置再交给内核，支持：
+
+| 输入 | 处理 |
+|---|---|
+| Clash / mihomo YAML | 直接使用，保留 `proxy-providers`、DNS 等设置 |
+| base64 包裹的 Clash YAML | 自动解码 |
+| 只有 `proxies:` 的片段 | 自动补 `PROXY` 分组与 `MATCH` 兜底规则 |
+| `ss://` `vmess://` `vless://` `trojan://` `hysteria2://` 分享链接列表 | 转成等价 Clash 节点并生成分组 |
+| sing-box / v2ray JSON | 明确报错说明不支持，而不是抛内核解析错误 |
+
+内核（`内核`）这边支持 Clash 系多种实现：官方 `mihomo`、`Clash.Meta`、Clash for Windows、Clash Verge 自带的 `verge-mihomo`，按常见安装目录自动发现，也可用 `corePath` 指定。检测到 `sing-box` / `v2ray` / `xray` 时会说明配置格式不兼容。
+
 ## 分流优先级
 
 | 条件 | 处理 |

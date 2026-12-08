@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { EventEmitter } from 'node:events'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter, once } from 'node:events'
+import { createServer } from 'node:net'
+import { pathToFileURL } from 'node:url'
 import { parse } from 'yaml'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +10,51 @@ import { Readable } from 'node:stream'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { apply, CoreManager } from './index.js'
+
+test('a source-only ZIP loads without YAML and reports how to enable the core', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-proxy-no-deps-'))
+  t.after(() => rmSync(dir, { recursive: true }))
+  for (const file of ['package.json', 'index.js', 'external-proxy.js', 'model-routing.js', 'relay.js', 'formats.js']) {
+    copyFileSync(new URL(file, import.meta.url), join(dir, file))
+  }
+  const { CoreManager: BareManager } = await import(pathToFileURL(join(dir, 'index.js')).href)
+  const manager = new BareManager({ dataDir: dir }, () => {})
+  assert.throws(() => manager.renderConfig(), { status: 503, message: /npm install --omit=dev/ })
+})
+
+test('proxy probe uses the fetch implementation shipped with its proxy agent', async (t) => {
+  const server = createServer()
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address()
+  await new Promise((resolve) => server.close(resolve))
+  t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected global fetch') })
+  const manager = new CoreManager({}, () => {})
+  await assert.rejects(manager.testProxy(port), new RegExp(String(port)))
+})
+
+test('port conflicts keep settings available and block embedded startup', async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-proxy-port-conflict-'))
+  const routes = new Map()
+  const effects = []
+  const webServer = { register({ path, handler }) { routes.set(path, handler) } }
+  t.after(() => {
+    for (const dispose of effects.reverse()) dispose()
+    rmSync(dataDir, { recursive: true })
+  })
+  apply({
+    get: () => webServer,
+    on: () => () => {},
+    effect(fn) { const dispose = fn(); if (dispose) effects.push(dispose) },
+  }, { dataDir, mixedPort: 7891, controllerPort: 7891 })
+  let state
+  await routes.get('/api/dsh-proxy/state')({
+    method: 'GET', headers: { host: '127.0.0.1:51936' }, socket: { remoteAddress: '127.0.0.1' },
+  }, { writeHead(status) { assert.equal(status, 200) }, end(text) { state = JSON.parse(text).value } })
+  assert.equal(state.running, false)
+  assert.equal(state.embeddedBlocked, true)
+  assert.match(state.embeddedIssue, /端口相同/)
+})
 
 test('strategy writes are persisted and exposed by the settings state route', async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), 'dsh-proxy-settings-'))
@@ -82,7 +129,7 @@ dns:
   nameserver: [1.1.1.1]
 proxy-groups:
   - name: Test
-    proxies: ["剩余流量：1 GB", "流量包-香港"]
+    proxies: ["剩余流量：1 GB", "剩余流量 71 GB", "官网 example.com", "流量包-香港"]
   - name: All
     proxies: ["套餐到期：明天"]
 `)
@@ -95,7 +142,11 @@ proxy-groups:
   assert.equal(config['external-controller'], '127.0.0.1:19091')
   assert.match(config.secret, /^[a-f0-9]{24}$/)
   assert.deepEqual(config.dns, { enable: true, nameserver: ['1.1.1.1'] })
-  assert.deepEqual(config['proxy-groups'].map((group) => group.proxies), [['流量包-香港'], ['套餐到期：明天']])
+  assert.deepEqual(config['proxy-groups'].map((group) => group.proxies), [['流量包-香港'], ['REJECT']])
+  const previous = readFileSync(manager.renderConfig(), 'utf8')
+  writeFileSync(manager.profilePath(), 'proxies: [')
+  assert.throws(() => manager.renderConfig(), /重新导入/)
+  assert.equal(readFileSync(join(dataDir, 'config.yaml'), 'utf8'), previous)
 })
 
 test('serializes core operations and waits for exit instead of the killed flag', async () => {

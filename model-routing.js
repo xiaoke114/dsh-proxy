@@ -101,6 +101,13 @@ export function installModelRouting(ctx, { undici, proxyUrl, enabled, policy }) 
       [Symbol.asyncIterator]() { return this },
       next(value) { return scope.run(route, () => iterator.next(value)) },
       return(value) { return scope.run(route, () => iterator.return?.(value) ?? Promise.resolve({ done: true, value })) },
+      throw(error) {
+        return scope.run(route, async () => {
+          if (iterator.throw) return iterator.throw(error)
+          await iterator.return?.()
+          throw error
+        })
+      },
     }
   })
   try {

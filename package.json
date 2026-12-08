@@ -1,11 +1,11 @@
 {
   "name": "@local/dsh-proxy",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "description": "Route DSH model requests by provider and model ID through an embedded mihomo core or directly.",
   "scripts": {
-    "test": "node --test model-routing.test.mjs selection.test.mjs external-proxy.test.mjs"
+    "test": "node --test model-routing.test.mjs selection.test.mjs external-proxy.test.mjs relay.test.mjs"
   },
   "main": "index.js",
   "exports": {
@@ -17,6 +17,8 @@
   "files": [
     "index.js",
     "model-routing.js",
+    "relay.js",
+    "formats.js",
     "external-proxy.js",
     "LICENSE",
     "client.js",
