@@ -46,7 +46,7 @@ test('port conflicts keep settings available and block embedded startup', async 
     get: () => webServer,
     on: () => () => {},
     effect(fn) { const dispose = fn(); if (dispose) effects.push(dispose) },
-  }, { dataDir, mixedPort: 7891, controllerPort: 7891 })
+  }, { dataDir, mixedPort: 7891, controllerPort: 7891, relayPort: 7891 })
   let state
   await routes.get('/api/dsh-proxy/state')({
     method: 'GET', headers: { host: '127.0.0.1:51936' }, socket: { remoteAddress: '127.0.0.1' },
@@ -54,6 +54,22 @@ test('port conflicts keep settings available and block embedded startup', async 
   assert.equal(state.running, false)
   assert.equal(state.embeddedBlocked, true)
   assert.match(state.embeddedIssue, /端口相同/)
+  assert.equal(state.routing.available, false)
+  assert.equal(state.relay.listening, false)
+  assert.match(state.relay.error, /端口相同/)
+
+  const req = Object.assign(Readable.from([JSON.stringify({ action: 'external', port: 64321 })]), {
+    method: 'POST', headers: { host: '127.0.0.1:51936', 'content-type': 'application/json' },
+    socket: { remoteAddress: '127.0.0.1' },
+  })
+  await routes.get('/api/dsh-proxy/routing')(req, {
+    writeHead(status) { assert.equal(status, 200) }, end() {},
+  })
+  await routes.get('/api/dsh-proxy/state')({
+    method: 'GET', headers: { host: '127.0.0.1:51936' }, socket: { remoteAddress: '127.0.0.1' },
+  }, { writeHead(status) { assert.equal(status, 200) }, end(text) { state = JSON.parse(text).value } })
+  assert.equal(state.routing.available, true)
+  assert.equal(state.routing.externalPort, 64321)
 })
 
 test('strategy writes are persisted and exposed by the settings state route', async (t) => {
@@ -69,7 +85,7 @@ test('strategy writes are persisted and exposed by the settings state route', as
     get: () => webServer,
     on: () => () => {},
     effect(fn) { const dispose = fn(); if (dispose) effects.push(dispose) },
-  }, { dataDir, autoStart: false, controllerPort: 65535 })
+  }, { dataDir, autoStart: false, controllerPort: 65535, relayEnabled: false })
 
   async function request(path, body, status = 200, chunks = body ? [JSON.stringify(body)] : []) {
     const req = Object.assign(Readable.from(chunks), {
@@ -147,6 +163,22 @@ proxy-groups:
   writeFileSync(manager.profilePath(), 'proxies: [')
   assert.throws(() => manager.renderConfig(), /重新导入/)
   assert.equal(readFileSync(join(dataDir, 'config.yaml'), 'utf8'), previous)
+})
+
+test('explicit corePath takes precedence over the cached core', (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-proxy-core-path-'))
+  t.after(() => rmSync(dataDir, { recursive: true }))
+  const coreDir = join(dataDir, 'core')
+  mkdirSync(coreDir)
+  const cached = join(coreDir, process.platform === 'win32' ? 'mihomo.exe' : 'mihomo')
+  writeFileSync(cached, 'cached')
+  const corePath = join(dataDir, 'custom-core')
+  writeFileSync(corePath, 'custom')
+  const manager = new CoreManager({ dataDir, coreDir, corePath }, () => {})
+  assert.equal(manager.coreBinary(), corePath)
+  assert.equal(manager.prepareFiles(), corePath)
+  manager.cfg.corePath = join(dataDir, 'missing-core')
+  assert.throws(() => manager.prepareFiles(), { status: 503, message: /corePath/ })
 })
 
 test('serializes core operations and waits for exit instead of the killed flag', async () => {

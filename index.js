@@ -17,7 +17,7 @@ import { createModelPolicy, installModelRouting, loadUndici } from './model-rout
 import { detectLocalProxies, isLocalSettingsRequest, validPort } from './external-proxy.js'
 import { createRelay } from './relay.js'
 import { normalizeSubscription } from './formats.js'
-import { basename, join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { connect } from 'node:net'
 import { createWriteStream } from 'node:fs'
@@ -215,8 +215,8 @@ export class CoreManager {
 
   coreBinary() {
     const embedded = join(this.cfg.coreDir, CORE_NAME)
+    if (this.cfg.corePath) return resolve(this.cfg.corePath)
     if (existsSync(embedded)) return embedded
-    if (this.cfg.corePath && existsSync(this.cfg.corePath)) return this.cfg.corePath
     return CORE_CANDIDATES.find((file) => existsSync(file)) ?? ''
   }
 
@@ -224,7 +224,13 @@ export class CoreManager {
     ensureDir(this.cfg.dataDir)
     ensureDir(this.cfg.coreDir)
     const embedded = join(this.cfg.coreDir, CORE_NAME)
-    if (!existsSync(embedded)) {
+    if (this.cfg.corePath) {
+      const path = this.coreBinary()
+      if (!statSync(path, { throwIfNoEntry: false })?.isFile()) {
+        throw new SettingsError('corePath 未指向可用的内核文件，请检查插件配置。', 503)
+      }
+      this.logger(`使用 corePath 指定的内核：${path}`)
+    } else if (!existsSync(embedded)) {
       const source = this.coreBinary()
       if (!source) {
         const foreign = FOREIGN_CORE_NAMES
@@ -238,12 +244,8 @@ export class CoreManager {
         throw new SettingsError('找不到可用的 Clash 系内核（mihomo / Clash.Meta / Clash Verge），'
           + '请在插件配置里填 corePath。', 503)
       }
-      if (source !== this.cfg.corePath) {
-        copyFileSync(source, embedded)
-        this.logger(`已把内核 ${basename(source)} 拷贝到 ${embedded}（${Math.round(fileSize(embedded) / 1048576)} MB），之后不再依赖外部安装`)
-      } else {
-        this.logger(`使用 corePath 指定的内核：${source}`)
-      }
+      copyFileSync(source, embedded)
+      this.logger(`已把内核 ${basename(source)} 拷贝到 ${embedded}（${Math.round(fileSize(embedded) / 1048576)} MB），之后不再依赖外部安装`)
     }
     for (const name of ['geoip.dat', 'geosite.dat', 'Country.mmdb', 'ASN.mmdb']) {
       const target = join(this.cfg.dataDir, name)
@@ -251,7 +253,7 @@ export class CoreManager {
       const source = [join(CV_DATA, name), join(CV_INSTALL, 'resources', name)].find((p) => existsSync(p))
       if (source) copyFileSync(source, target)
     }
-    return existsSync(embedded) ? embedded : this.cfg.corePath
+    return this.cfg.corePath ? this.coreBinary() : embedded
   }
 
   /* ---- 订阅（profile） ---- */
@@ -261,7 +263,11 @@ export class CoreManager {
   }
 
   applyProfile(text, meta) {
-    const config = stripOwnedKeys(subscriptionConfig(text))
+    this.saveProfile(subscriptionConfig(text), meta)
+  }
+
+  saveProfile(config, meta) {
+    stripOwnedKeys(config)
     ensureDir(this.cfg.dataDir)
     writeTextAtomic(this.profilePath(), requireYaml().stringify(config))
     this.state.profileSource = meta.source
@@ -309,12 +315,10 @@ export class CoreManager {
         chunks.push(chunk)
       }
       const text = Buffer.concat(chunks).toString('utf8')
-      const compact = text.replace(/\s+/g, '')
-      const encoded = /^[A-Za-z0-9+/=]+$/.test(compact)
-      const configText = encoded ? Buffer.from(compact, 'base64').toString('utf8') : text
-      try { subscriptionConfig(configText) } catch { continue }
-      this.applyProfile(configText, { source: 'url', name })
-      return { name, bytes, ua, ...(encoded ? { decodedBase64: true } : {}) }
+      let profile
+      try { profile = normalizeSubscription(text) } catch { continue }
+      this.saveProfile(profile.config, { source: 'url', name })
+      return { name, bytes, ua, ...(profile.format.endsWith('-base64') ? { decodedBase64: true } : {}) }
     }
     throw new SettingsError('订阅未返回有效的 Clash 配置，请检查订阅格式。')
   }
@@ -417,8 +421,9 @@ export class CoreManager {
     return task
   }
 
-  start() {
+  start(beforeStart = () => true) {
     return this.queueLifecycle(async () => {
+      if (!beforeStart()) return
       try {
         const result = await this.startCore()
         this.startupIssue = ''
@@ -680,23 +685,20 @@ export function apply(ctx, config) {
 
   const info = (message) => console.log(TAG, message)
   const core = new CoreManager(cfg, info)
+  const reservedPorts = new Set([cfg.mixedPort, cfg.controllerPort])
+  if (cfg.relayEnabled) reservedPorts.add(cfg.relayPort)
   const externalPort = () => {
     const port = core.state.externalPort
-    return validPort(port) && port !== cfg.mixedPort && port !== cfg.controllerPort ? port : null
+    return validPort(port) && !reservedPorts.has(port) ? port : null
   }
   const failedDiscoveries = new Set()
-  // A blocked embedded core with no external port has nowhere to send proxy
-  // traffic. Leave routing off in that case so model requests keep using the
-  // host's own networking instead of failing inside the request path.
-  const routingConfigured = !embeddedIssue || externalPort() !== null
+  const routingConfigured = () => !embeddedIssue || externalPort() !== null
   let routingAvailable = false
-  if (!routingConfigured) pluginLog(`apply: 跳过模型分流，${embeddedIssue}`)
   try {
-    if (!routingConfigured) throw new SettingsError(embeddedIssue, 503)
     ctx.effect(() => installModelRouting(ctx, {
       undici: loadUndici(),
       proxyUrl: () => `http://127.0.0.1:${externalPort() ?? cfg.mixedPort}`,
-      enabled: () => core.state.routingEnabled === true,
+      enabled: () => routingConfigured() && core.state.routingEnabled === true,
       policy: createModelPolicy(cfg.modelRoutes, {
         mode: () => core.state.strategyMode,
         apiPolicies: () => core.state.apiPolicies,
@@ -719,7 +721,7 @@ export function apply(ctx, config) {
   let startupTimer
   ctx.effect(() => () => {
     clearTimeout(startupTimer)
-    void core.stop().catch((error) => pluginLog(`停止内核失败：${error.message}`))
+    return core.stop().catch((error) => pluginLog(`停止内核失败：${error.message}`))
   }, 'dsh-proxy: 停内核')
 
   /* 内置中继：取代外部的本机网关脚本。
@@ -727,15 +729,30 @@ export function apply(ctx, config) {
    * HTTPS 并经内嵌代理出海 —— 不需要额外进程，也不需要 Clash Verge。 */
   const relayState = { enabled: Boolean(cfg.relayEnabled), port: cfg.relayPort,
     upstream: cfg.relayUpstream, listening: false, error: '' }
-  const relay = cfg.relayEnabled
-    ? createRelay({
+  let relay
+  if (cfg.relayEnabled) {
+    try {
+      if (cfg.relayPort === cfg.mixedPort || cfg.relayPort === cfg.controllerPort) {
+        throw new SettingsError('中继端口与内嵌代理或控制端口相同，请在插件配置中设置不同端口。')
+      }
+      relay = createRelay({
         port: cfg.relayPort,
         upstream: cfg.relayUpstream,
-        proxyUrl: () => (core.state.routingEnabled === true ? `http://127.0.0.1:${externalPort() ?? cfg.mixedPort}` : null),
+        proxyUrl: () => {
+          if (core.state.routingEnabled !== true) return null
+          if (!routingConfigured()) throw new Error('代理不可用，请检查内嵌配置或选择外部代理。')
+          return `http://127.0.0.1:${externalPort() ?? cfg.mixedPort}`
+        },
         undici: loadUndici(),
         log: (message) => { pluginLog(`relay: ${message}`); info(message) },
       })
-    : null
+      relayState.upstream = relay.upstream
+    } catch (error) {
+      relayState.upstream = ''
+      relayState.error = error instanceof SettingsError ? error.message : '无法初始化中继，请检查上游地址和宿主 HTTP 传输。'
+      pluginLog(`中继未初始化：${relayState.error}`)
+    }
+  }
 
   if (relay) {
     ctx.effect(() => {
@@ -750,7 +767,7 @@ export function apply(ctx, config) {
       return () => {
         stopped = true
         relayState.listening = false
-        void relay.stop().catch((error) => pluginLog(`停止中继失败：${error.message}`))
+        return relay.stop().catch((error) => pluginLog(`停止中继失败：${error.message}`))
       }
     }, 'dsh-proxy: 内置中继')
   }
@@ -760,9 +777,7 @@ export function apply(ctx, config) {
     startupTimer = setTimeout(() => {
       void (async () => {
         try {
-          if (externalPort() !== null) return
-          await core.start()
-          pluginLog('autoStart: 内核已就绪')
+          if (await core.start(() => externalPort() === null)) pluginLog('autoStart: 内核已就绪')
         } catch (error) {
           pluginLog(`autoStart 失败：${error?.message ?? error}`)
           info(`自动启动失败：${error?.message ?? error}`)
@@ -843,7 +858,7 @@ export function apply(ctx, config) {
       embeddedIssue: embeddedIssue || core.startupIssue || '',
       embeddedBlocked: Boolean(embeddedIssue),
       relay: { ...relayState },
-      routing: { ...routing, available: routingAvailable, externalPort: externalPort() },
+      routing: { ...routing, available: routingAvailable && routingConfigured(), externalPort: externalPort() },
     }
   })
 
@@ -851,10 +866,15 @@ export function apply(ctx, config) {
     const body = await readBody(req)
     if (body.action !== 'start' && body.action !== 'stop') throw new SettingsError('无效的内核操作')
     if (body.action === 'stop') {
+      clearTimeout(startupTimer)
       await core.stop()
       return { running: false }
     }
-    const started = await core.start()
+    clearTimeout(startupTimer)
+    const started = await core.start(() => {
+      if (externalPort() !== null) throw new SettingsError('当前正在使用外部代理，请先切回内嵌代理。', 409)
+      return true
+    })
     return { running: true, ...started }
   })
 
@@ -898,12 +918,12 @@ export function apply(ctx, config) {
 
   route('/api/dsh-proxy/routing', async (req) => {
     const body = await readBody(req)
-    if (body.action === 'detect') return { candidates: detectLocalProxies().filter(({ port }) => port !== cfg.mixedPort && port !== cfg.controllerPort) }
+    if (body.action === 'detect') return { candidates: detectLocalProxies().filter(({ port }) => !reservedPorts.has(port)) }
     if (body.action === 'test') return core.testProxy(externalPort() ?? cfg.mixedPort)
     if (body.action === 'external') {
       const port = body.port
-      if (port !== null && (!validPort(port) || port === cfg.mixedPort || port === cfg.controllerPort)) {
-        throw new SettingsError('请选择外部代理的 HTTP / Mixed 端口，不能与内嵌端口相同')
+      if (port !== null && (!validPort(port) || reservedPorts.has(port))) {
+        throw new SettingsError('请选择外部代理的 HTTP / Mixed 端口，不能与插件自身端口相同')
       }
       await core.queueLifecycle(async () => {
         if (port === null && cfg.autoStart) await core.startCore()

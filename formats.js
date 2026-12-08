@@ -42,6 +42,15 @@ function buildProxy(name, rest) {
 }
 
 function parseShareLink(line, index) {
+  try {
+    return parseShareLinkFields(line, index)
+  } catch (error) {
+    if (error instanceof URIError) return null
+    throw error
+  }
+}
+
+function parseShareLinkFields(line, index) {
   const scheme = /^([a-z0-9]+):\/\//i.exec(line)?.[1]?.toLowerCase()
   if (!scheme) return null
   const fallback = `${scheme}-${index + 1}`
@@ -73,6 +82,7 @@ function parseShareLink(line, index) {
     if (!decoded) return null
     let json
     try { json = JSON.parse(decoded) } catch { return null }
+    if (!isRecord(json)) return null
     const port = asPort(json.port)
     if (!json.add || !port || !json.id) return null
     const network = String(json.net || 'tcp')
@@ -171,9 +181,10 @@ export function normalizeSubscription(text) {
   let body = raw
   let format = 'clash'
   const looksYaml = /^\s*(proxies|proxy-providers|mixed-port|port|rules)\s*:/m.test(body)
-  if (!looksYaml) {
-    const decoded = decodeBase64(body.replace(/\s+/g, ''))
-    if (/^\s*(proxies|proxy-providers)\s*:/m.test(decoded)) { body = decoded; format = 'clash-base64' }
+  const compact = raw.replace(/\s+/g, '')
+  if (!looksYaml && /^[A-Za-z0-9+/_-]+={0,2}$/.test(compact)) {
+    body = decodeBase64(compact).trim()
+    format = 'clash-base64'
   }
 
   if (/^\s*(proxies|proxy-providers|mixed-port|port|rules)\s*:/m.test(body)) {
@@ -206,7 +217,8 @@ export function normalizeSubscription(text) {
     if (proxy) proxies.push(proxy)
   }
   if (proxies.length) {
-    return { config: complete({ proxies, 'proxy-groups': [], rules: [] }), format: 'share-links' }
+    return { config: complete({ proxies, 'proxy-groups': [], rules: [] }),
+      format: format === 'clash-base64' ? 'share-links-base64' : 'share-links' }
   }
   throw new Error('无法识别这份订阅。支持 Clash/mihomo YAML、base64 包裹的 YAML，以及 ss/vmess/vless/trojan/hysteria2 分享链接。')
 }

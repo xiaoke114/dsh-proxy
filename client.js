@@ -39,7 +39,7 @@ window.__ModuleLoader__.load({
       noNodes: '内核启动并导入订阅后，这里会出现节点组',
       routing: '模型分流',
       relay: '内置中继',
-      relayOn: '已开启：本机 provider 可直接指向 http://127.0.0.1:{port}/v1，请求经内置代理出海，不需要外部网关或 Clash Verge。',
+      relayOn: '本机 provider 可使用 http://127.0.0.1:{port}/v1。启用按模型分流时，中继使用当前配置的代理。',
       relayOff: '已关闭：provider 需自己配置出海方式。',
       relayUnavailable: '中继未启动',
       relayUpstream: '转发目标',
@@ -105,7 +105,7 @@ window.__ModuleLoader__.load({
       noNodes: 'Node groups appear once the core runs with a subscription',
       routing: 'Model routing',
       relay: 'Built-in relay',
-      relayOn: 'On: point a local provider at http://127.0.0.1:{port}/v1 — requests leave through the embedded proxy, no extra gateway or Clash Verge needed.',
+      relayOn: 'Point a local provider at http://127.0.0.1:{port}/v1. The relay uses the configured proxy when model routing is enabled.',
       relayOff: 'Off: the provider must handle its own egress.',
       relayUnavailable: 'Relay not running',
       relayUpstream: 'Forwards to',
@@ -324,7 +324,7 @@ window.__ModuleLoader__.load({
           state.running
             ? h('button', { style: S.danger, disabled: busy !== '', onClick: () => run('core', '/api/dsh-proxy/core', { action: 'stop' }) },
                 busy === 'core' ? t('working') : t('stop'))
-            : h('button', { style: S.primary, disabled: busy !== '' || state.embeddedBlocked, onClick: () => run('core', '/api/dsh-proxy/core', { action: 'start' }) },
+            : h('button', { style: S.primary, disabled: busy !== '' || state.embeddedBlocked || Boolean(state.routing.externalPort), onClick: () => run('core', '/api/dsh-proxy/core', { action: 'start' }) },
                 busy === 'core' ? t('starting') : t('start')),
           h('button', { style: S.button, onClick: () => { void refresh() } }, t('refresh')),
         ),
